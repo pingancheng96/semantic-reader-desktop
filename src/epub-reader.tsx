@@ -1,3 +1,4 @@
+import type {TextSearchJump} from './text-search.js';
 import {currentLanguage} from './languages.js';
 import {ReaderToolbar,pageTurnDirection} from './reader-toolbar.js';
 import {ReaderNavigation, readReaderPreference, saveReaderPreference, type ReaderNavigationState} from './reader-navigation.js';
@@ -55,8 +56,8 @@ function align(doc:Document, content:string, start:number, end:number):Anchor[] 
   return anchors;
 }
 
-export function EpubReader<M extends Mark>({id,content,layout,marks,focused,visible,toolbar,navigation,onSelect,onMark}:{
-  id:string;content:string;layout:string;marks:M[];focused:string;visible:boolean;toolbar:HTMLElement|null;navigation:ReaderNavigationState;
+export function EpubReader<M extends Mark>({id,content,layout,marks,focused,searchJump,visible,toolbar,navigation,onSelect,onMark}:{
+  id:string;content:string;layout:string;marks:M[];focused:string;searchJump?:TextSearchJump|null;visible:boolean;toolbar:HTMLElement|null;navigation:ReaderNavigationState;
   onSelect:(selection:{document_id:string;surface:string;start:number;end:number},double:boolean)=>void;onMark:(mark:M)=>void;
 }) {
   const isVisible=useRef(visible);
@@ -406,6 +407,31 @@ export function EpubReader<M extends Mark>({id,content,layout,marks,focused,visi
     });
     if (index>=0 && view.current) navigate(()=>view.current!.goTo(overlays.current.get(focused) ?? index));
   },[ready,focused,marks,layout]);
+
+  const libraryJump=useRef({chapter:0,exact:0});
+  const libraryHighlight=useRef<string|null>(null);
+  useEffect(()=>{
+    if(!ready || !visible || !searchJump || !view.current)return;
+    const chapters=(JSON.parse(layout) as {nodes:WebNode[]}).nodes;
+    const index=chapters.findIndex(chapter=>{const offsets=bounds(chapter);return offsets.length && offsets[0]<=searchJump.start && (offsets.at(-1) ?? -1)>=searchJump.end;});
+    if(index<0)return;
+    if(libraryJump.current.chapter!==searchJump.token){
+      libraryJump.current.chapter=searchJump.token;void navigate(()=>view.current!.goTo(index));
+    }
+    if(libraryJump.current.exact===searchJump.token)return;
+    const anchors=sections.current.get(index);if(!anchors)return;
+    const start=anchors.find(anchor=>anchor.offsets.includes(searchJump.start));
+    const end=[...anchors].reverse().find(anchor=>anchor.offsets.includes(searchJump.end));
+    if(!start || !end)return;
+    const range=start.node.ownerDocument.createRange();range.setStart(start.node,start.offsets.indexOf(searchJump.start));range.setEnd(end.node,end.offsets.indexOf(searchJump.end));
+    const cfi=view.current.getCFI(index,range);libraryJump.current.exact=searchJump.token;
+    void navigate(async()=>{
+      await view.current!.goTo(cfi);
+      if(libraryHighlight.current)await view.current!.deleteAnnotation({id:'library-search-hit',value:libraryHighlight.current});
+      libraryHighlight.current=cfi;
+      await view.current!.addAnnotation({id:'library-search-hit',value:cfi});
+    });
+  },[ready,visible,searchJump,layout,revision]);
 
   function saveBookmarks(next:typeof bookmarks) {
     try {localStorage.setItem(key,JSON.stringify(next));setBookmarks(next);}

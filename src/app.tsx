@@ -1,6 +1,9 @@
+import {WordGraph} from './word-graph.js';
+import {ConnectionsPanel,ConnectionsDialog,WordlistsPage} from './connections.js';
 import {languages,currentLanguage,explanationLanguage,languageKey} from './languages.js';
 import {DestinationSelect,SilOrganizer,clearSilProgress} from './sil-organizer.js';
 import {UpdateSettings} from './update-settings.js';
+import type {TextSearchJump} from './text-search.js';
 import {TextLibrary} from './text-library.js';
 import {ReaderToolbar} from './reader-toolbar.js';
 import {ReaderNavigation, readReaderPreference, saveReaderPreference, useReaderNavigation, type ReaderNavigationState} from './reader-navigation.js';
@@ -33,7 +36,7 @@ type SavedNote = Sense & {group_name:string; learning?:string|null};
 type Candidates = {lookup_lemma?:string;context: string; exact: Sense[]; reused: Sense[]; groups: Group[]; notes:SavedNote[]};
 type GroupFields = {name: string; description: string; vocabulary: string; sil_code?:string|null};
 type Learning = {usage_note: string; example: string; etymology?:string|null; mnemonic?:string|null;
-  ipa_uk?:string|null; ipa_us?:string|null; part_of_speech?:string|null;
+  ipa_uk?:string|null; ipa_us?:string|null; part_of_speech?:string|null; entry_part_of_speech?:string|null;
   related: {expression: string; kind: 'synonym' | 'related' | 'collocation'; note: string}[]};
 type LemmaDecision={requested:string;used:string;accepted:boolean;forced:boolean;reason:string;reason_missing:boolean};
 type Suggestion = {lemma_decision?:LemmaDecision;suggestion: {lemma: string; meaning: string; context_meaning:string; group_id: string | null; sense_id?: string | null; lemma_reason?:string|null; group_reason?: string | null;
@@ -319,8 +322,8 @@ function SenseGlossEditor({sense,ai,busy,onSave}:{sense:Sense;ai?:{endpoint:stri
   </div>;
 }
 
-function SilSenseList({category,query,library,busy,onCount,openCategory,openDocument,move,remove,directOnly,ai,editMeaning}:{
-  category:string;query:string;library:Library;busy:boolean;onCount:(count:number)=>void;openCategory:(code:string)=>void;openDocument:(id:string,mark:string)=>void;move:(sense:Sense,code:string)=>void;remove:(sense:Sense,code:string)=>void;directOnly:boolean;ai?:{endpoint:string;model:string};editMeaning:SaveSenseMeaning;
+function SilSenseList({category,query,library,busy,onCount,openCategory,openDocument,move,remove,directOnly,ai,editMeaning,connectionRevision,connectionChanged,openSense,viewGraph}:{
+  category:string;query:string;library:Library;busy:boolean;onCount:(count:number)=>void;openCategory:(code:string)=>void;openDocument:(id:string,mark:string)=>void;move:(sense:Sense,code:string)=>void;remove:(sense:Sense,code:string)=>void;directOnly:boolean;ai?:{endpoint:string;model:string};editMeaning:SaveSenseMeaning;connectionRevision:number;connectionChanged:()=>void;openSense:(id:string)=>void;viewGraph:(id:string)=>void;
 }) {
   const domains = useSilCatalog();
   const [sort,setSort] = useState(()=>readReaderPreference('senseListSort') || 'category');
@@ -371,6 +374,7 @@ function SilSenseList({category,query,library,busy,onCount,openCategory,openDocu
           </small>
         </summary>
           <SenseGlossEditor sense={row} ai={ai} busy={busy} onSave={editMeaning}/>
+          <ConnectionsPanel sense={row} ai={ai} busy={busy} revision={connectionRevision} onChanged={connectionChanged} openSense={openSense} viewGraph={viewGraph}/>
           {row.sil_diagnostic != null && <details>
             <summary>查看上次 AI 分类排错记录</summary>
             <pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{JSON.stringify(row.sil_diagnostic,null,2)}</pre>
@@ -653,10 +657,10 @@ function captureReadingAnchor(area:HTMLElement) {
   return null;
 }
 
-function Reader({data, visible, focused, onMark, onSelect, editing, busy, beginEdit, cancel, save, toolbar, scrollPosition, navigation, readingAnchor, notesCollapsed}: {
+function Reader({data, visible, focused, searchJump, onMark, onSelect, editing, busy, beginEdit, cancel, save, toolbar, scrollPosition, navigation, readingAnchor, notesCollapsed}: {
   toolbar:HTMLElement|null; scrollPosition:{current:number}; navigation:ReaderNavigationState;
   readingAnchor:{current:ReturnType<typeof captureReadingAnchor>}; notesCollapsed:boolean;
-  data: Read; visible: boolean; focused: string; onMark: (m: Mark) => void;
+  data: Read; visible: boolean; focused: string; searchJump?:TextSearchJump|null; onMark: (m: Mark) => void;
   onSelect: (s: Selection, doubleClick: boolean) => void;
   editing:boolean; busy:boolean; beginEdit:()=>void; cancel:()=>void; save:(edit:EditedDocument)=>void;
 }) {
@@ -862,6 +866,13 @@ function Reader({data, visible, focused, onMark, onSelect, editing, busy, beginE
     return result;
   }, [web,lines,content]);
   const matches = useMemo(() => articleMatches(blocks,query), [blocks,query]);
+  useEffect(()=>{
+    if(!searchJump || !visible || editing)return;
+    const hits=articleMatches(blocks,searchJump.query);
+    const exact=hits.findIndex(hit=>hit.start===searchJump.start);
+    setQuery(searchJump.query);setCurrent(Math.max(0,exact));setSearchOpen(true);
+  },[searchJump?.token,visible,editing,blocks]);
+
   const active = matches.length ? current % matches.length : 0;
   useEffect(() => {
     if (matches.length) ref.current?.querySelector('.article-hit.active')?.scrollIntoView({block:'center'});
@@ -1032,8 +1043,25 @@ function Reader({data, visible, focused, onMark, onSelect, editing, busy, beginE
   </div></div></div></>;
 }
 
+function LibrarySearch({value,disabled,onSearch}:{value:string;disabled:boolean;onSearch:(query:string)=>void}) {
+  const [draft,setDraft]=useState(value);
+  useEffect(()=>setDraft(value),[value]);
+  return <form className="search" onSubmit={event=>{event.preventDefault();if(!disabled)onSearch(draft.trim());}}>
+    <input aria-label="搜索" placeholder="搜索词或释义" value={draft} maxLength={200}
+      onChange={event=>setDraft(event.target.value)}
+      onKeyDown={event=>{if(event.key==='Enter' && event.nativeEvent.isComposing)event.preventDefault();}}/>
+    <button disabled={disabled} aria-label="执行搜索">⌕</button>
+  </form>;
+}
+
 function App() {
-  const [mode,setMode] = useState<'texts'|'reader'|'library'|'settings'|'help'>('texts');
+  const [mode,setMode] = useState<'texts'|'reader'|'library'|'settings'|'help'|'wordlists'|'graph'>('texts');
+  const [connectionRevision,setConnectionRevision]=useState(0);
+  const [connectionSense,setConnectionSense]=useState<string|null>(null);
+  const [graphStart,setGraphStart]=useState<{id:string;token:number}|null>(null);
+  function showGraph(id:string){setGraphStart({id,token:Date.now()});setMode('graph');}
+
+  const connectionChanged=()=>setConnectionRevision(value=>value+1);
   const [lib,setLib] = useState<Library>(empty);
   const [webUrl,setWebUrl] = useState('');
   const webImportDialog = useRef<HTMLDialogElement>(null);
@@ -1063,6 +1091,7 @@ function App() {
   const [renaming,setRenaming] = useState<{id:string;title:string}|null>(null);
   const [deleteDocId,setDeleteDocId] = useState('');
   const [focus,setFocus] = useState('');
+  const [textSearchJump,setTextSearchJump]=useState<TextSearchJump|null>(null);
   const [selection,setSelection] = useState<Selection | null>(null);
   const [activeMark,setActiveMark] = useState<Mark | null>(null);
   const [candidate,setCandidate] = useState<Candidates | null>(null);
@@ -1195,6 +1224,7 @@ function App() {
     setSelection(null); setCandidate(null); setActiveMark(null); setAiNote(''); setLearning(null); setMarkSuggestion(null);
   }
   async function openDoc(id: string, markId = '') {
+    setTextSearchJump(null);
     setRenaming(null);
     const data = await call<Read>('document',{id});
     const recent = {...recentDocuments,[id]:Date.now()};
@@ -1230,7 +1260,7 @@ function App() {
       setActiveMark(mark=>mark && changed(mark));
       setCandidate(data=>data && {...data,notes:data.notes.map(changed),exact:data.exact.map(changed),reused:data.reused.map(changed)});
       setDetail(data=>data && {...data,senses:data.senses.map(changed),marks:data.marks.map(changed)});
-      await refresh();setNotice('通用释义已更新');
+      await refresh();connectionChanged();setNotice('通用释义已更新');
     } finally {lock.current=false;setBusy(false);}
   }
 
@@ -1276,8 +1306,8 @@ function App() {
         (typeof response.usage?.total_tokens === 'number' ? ' · ' + response.usage.total_tokens + ' tokens' : '') +
         (s.group_reason ? ' · ' + s.group_reason : '') +
         (response.group_check_failed ? ' · 语义组补查未完成，请核对归组。' : '') +
-        (response.lemma_check_failed ? ' · 原形补查未完成，可手动选择已有义项。' : '') +
-        (userLemma ? (s.lemma_reason ? ' · '+s.lemma_reason : s.lemma.trim().toLowerCase()!==userLemma.toLowerCase() ? ' · AI 返回的原形与手填不同，请核对。' : ' · 已参考手填原形。') : ''));
+        (response.lemma_check_failed ? ' · 词条补查未完成，可手动选择已有义项。' : '') +
+        (userLemma ? (s.lemma_reason ? ' · '+s.lemma_reason : s.lemma.trim().toLowerCase()!==userLemma.toLowerCase() ? ' · AI 返回的收录词条与手填不同，请核对。' : ' · 已参考手填收录词条。') : ''));
     } catch (error) {
       if (selectionRequest.current === request) {
         setAiNote(error instanceof Error ? error.message : String(error));
@@ -1376,7 +1406,8 @@ function App() {
             if (read && !editing) void task(()=>openDoc(read.document.id));
             else setMode('reader');
           }}>阅读器</button>
-        <button aria-current={mode==='library' ? 'page' : undefined} className={mode==='library'?'current':''} onClick={() => setMode('library')}>语义库</button>
+        <button aria-current={mode==='library' || mode==='wordlists' ? 'page' : undefined} className={mode==='library' || mode==='wordlists'?'current':''} onClick={() => setMode('library')}>语义库</button>
+        <button aria-current={mode==='graph' ? 'page' : undefined} className={mode==='graph'?'current':''} onClick={()=>setMode('graph')}>关系图</button>
         <button aria-current={mode==='settings' ? 'page' : undefined} className={mode==='settings'?'current':''} onClick={() => setMode('settings')}>设置</button>
         <button aria-current={mode==='help' ? 'page' : undefined} className={mode==='help'?'current':''}
           onClick={() => setMode('help')}>使用说明</button>
@@ -1385,6 +1416,9 @@ function App() {
         localStorage.setItem('learningLanguage',event.target.value);window.location.reload();
       }}>{languages.map(language=><option key={language.code} value={language.code}>{language.name} · {language.native}</option>)}</select></label>
     </header>
+    {connectionSense && <ConnectionsDialog id={connectionSense} revision={connectionRevision} ai={aiConfigured ? savedAi : undefined} busy={busy} onChanged={connectionChanged} openSense={setConnectionSense}
+      viewGraph={id=>{setConnectionSense(null);showGraph(id);}} close={()=>setConnectionSense(null)} openDocument={(id,mark)=>void task(()=>openDoc(id,mark))}
+      renderGloss={sense=><SenseGlossEditor sense={sense} ai={aiConfigured ? savedAi : undefined} busy={busy} onSave={updateSenseMeaning}/>}/>}
     <div className="status" aria-live="polite">{error ? <span className="error" role="alert">{error}</span> : busy ? '处理中…' : notice}</div>
     <div className={mode==='reader'
       ? 'workspace reading-workspace' + (notesCollapsed ? ' notes-collapsed' : '')
@@ -1392,6 +1426,7 @@ function App() {
       <div className="text-library-view" hidden={mode!=='texts'}>
         <TextLibrary documents={lib.documents} recent={recentDocuments} busy={busy} visible={mode==='texts'}
           open={id=>void task(()=>openDoc(id))}
+          openSearchHit={(id,jump)=>void task(async()=>{await openDoc(id);setTextSearchJump(jump);})}
           remove={(id,done)=>void task(async()=>{await deleteDocument(id);done();})}
           rename={(id,title,done)=>void task(async()=>{
             const savedTitle = await call<string>('document_rename',{id,title});
@@ -1438,12 +1473,7 @@ function App() {
       </div>
       {mode==='library' && <aside className="shelf">
         <div className="eyebrow">SEMANTIC LIBRARY</div>
-        <form className="search" onSubmit={e => submit(e,async () => {
-          const q = query.trim(); setFilter(q);
-        })}>
-          <input aria-label="搜索" placeholder="搜索词或释义" value={query} maxLength={200} onChange={e=>setQuery(e.target.value)}/>
-          <button disabled={busy} aria-label="执行搜索">⌕</button>
-        </form>
+        <LibrarySearch key={silFilter+':'+filter} value={query} disabled={busy} onSearch={q=>{setQuery(q);setFilter(q);}}/>
         {filter && <button className="quiet" onClick={()=>{setQuery('');setFilter('');}}>清除搜索 ×</button>}
         <SilNavigation directOnly={directOnly} setDirectOnly={setDirectOnly} key={silFilter} counts={lib.sil_counts ?? []} domains={silDomains} value={silFilter} disabled={busy} change={code=>{
           setSilOrganizerCategory(null);setSilFilter(code);
@@ -1519,13 +1549,13 @@ function App() {
             </section>}
             </div>
             {read.document.pdf ? <PdfReader key={read.document.id} id={read.document.id} marks={read.marks}
-              focused={focus} selection={selection} visible={mode==='reader'} toolbar={mode==='reader' ? readerToolbar : null} navigation={navigation} onSelect={capture} onClearSelection={resetSelection}
+              focused={focus} searchJump={textSearchJump} selection={selection} visible={mode==='reader'} toolbar={mode==='reader' ? readerToolbar : null} navigation={navigation} onSelect={capture} onClearSelection={resetSelection}
               onMark={openMarkNote}/> :
             read.document.epub && read.document.web_layout ? (mode==='reader' && <EpubReader key={read.document.id} id={read.document.id}
-              content={read.document.content} layout={read.document.web_layout} marks={read.marks} focused={focus}
+              content={read.document.content} layout={read.document.web_layout} marks={read.marks} focused={focus} searchJump={textSearchJump}
               visible={mode==='reader'} toolbar={mode==='reader' ? readerToolbar : null} navigation={navigation} onSelect={capture} onMark={openMarkNote}/>) :
             <Reader key={read.document.id + (editing ? ':edit' : '')} data={read} visible={mode==='reader'}
-              focused={focus} editing={editing} busy={busy} toolbar={mode==='reader' ? readerToolbar : null} navigation={navigation} readingAnchor={readingAnchor} notesCollapsed={notesCollapsed} scrollPosition={readerScroll} cancel={()=>setEditing(false)}
+              focused={focus} searchJump={textSearchJump} editing={editing} busy={busy} toolbar={mode==='reader' ? readerToolbar : null} navigation={navigation} readingAnchor={readingAnchor} notesCollapsed={notesCollapsed} scrollPosition={readerScroll} cancel={()=>setEditing(false)}
               beginEdit={()=>{resetSelection();setFocus('');setDeleteDocId('');setEditing(true);}}
               save={({content,positions,webNodes})=>void task(async()=>{
                 const {id,content:original} = read.document;
@@ -1557,11 +1587,13 @@ function App() {
             </section>
             <section className="word-meaning">
               <h3>通用释义{activeMark.lemma && activeMark.lemma.trim().toLowerCase()!==activeMark.surface.trim().toLowerCase() &&
-                <> <small>原形 · <b lang={currentLanguage().code}>{activeMark.lemma}</b></small></>}</h3>
+                <> <small>收录词条 · <b lang={currentLanguage().code}>{activeMark.lemma}</b></small></>}</h3>
               <p>{activeMark.meaning}</p>
               <SenseGlossEditor key={activeMark.sense_id} sense={{id:activeMark.sense_id,lemma:activeMark.lemma,meaning:activeMark.meaning,group_id:activeMark.group_id}}
                 ai={aiConfigured ? savedAi : undefined} busy={busy} onSave={updateSenseMeaning}/>
             </section>
+            <ConnectionsPanel key={'connections:'+activeMark.sense_id} preferredContextId={activeMark.id} sense={{id:activeMark.sense_id,group_id:activeMark.group_id,lemma:activeMark.lemma,meaning:activeMark.meaning}}
+              ai={aiConfigured ? savedAi : undefined} busy={busy} revision={connectionRevision} onChanged={connectionChanged} openSense={setConnectionSense} viewGraph={showGraph} defaultOpen/>
             <SilRelatedSenses key={activeMark.sense_id} id={activeMark.sense_id} domains={silDomains}
               openCategory={code=>{
                 setQuery('');setFilter('');setDirectOnly(false);setSilOrganizerCategory(null);setSilFilter(code);setMode('library');
@@ -1619,24 +1651,25 @@ function App() {
               </div>)}
             </section> : null}
             {candidate && <blockquote>{candidate.context}</blockquote>}
-            <label>原形或表达<input value={lemma} disabled={busy || suggesting} maxLength={240} onChange={e=>{
+            <label>收录词条<input value={lemma} disabled={busy || suggesting} maxLength={240} onChange={e=>{
               manualLemma.current=e.target.value;setLemma(e.target.value);setAttachSense('');setLemmaDecision(null);
             }}/></label>
             <label className="check"><input type="checkbox" checked={forceLemma} disabled={busy || suggesting || !lemma.trim()} onChange={e=>{
               setForceLemma(e.target.checked);manualLemma.current=lemma;setAttachSense('');
-            }}/>固定此原形（AI 不能改写，保存也使用此原形）</label>
+            }}/>固定此收录词条（AI 不能改写，通用释义也按此词条生成）</label>
             <button disabled={busy || suggesting || !aiConfigured} onClick={()=>void suggestSelection(selection, ++selectionRequest.current)}>
-              {suggesting ? '正在请求 AI 建议…' : forceLemma ? '按固定原形请求 AI 建议' : manualLemma.current?.trim() ? '按手填原形请求 AI 建议' : '请求 AI 建议'}
+              {suggesting ? '正在请求 AI 建议…' : forceLemma ? '按固定收录词条请求 AI 建议' : manualLemma.current?.trim() ? '按手填收录词条请求 AI 建议' : '请求 AI 建议'}
             </button>
-            {manualLemma.current?.trim() && <p className="muted">本次将参考手填原形：{manualLemma.current.trim()}</p>}
+            <p className="muted">可填写对应的形容词、名词等词族成员。通用释义解释收录词条；本句释义与发音仍对应高亮原文。</p>
+            {manualLemma.current?.trim() && <p className="muted">本次将参考手填收录词条：{manualLemma.current.trim()}</p>}
             {!aiConfigured ? <p className="muted">可在设置中配置 AI，或直接手动收录。</p> : null}
             {lemmaDecision && <section className="lemma-decision" role="status">
-              <p><b>{lemmaDecision.forced ? '原形已固定' : lemmaDecision.accepted ? '已采用手填原形' : '未采用手填原形'}</b></p>
+              <p><b>{lemmaDecision.forced ? '收录词条已固定' : lemmaDecision.accepted ? '已采用手填收录词条' : '未采用手填收录词条'}</b></p>
               <p>手填：{lemmaDecision.requested} · 本次使用：{lemmaDecision.used}</p>
               <p>{lemmaDecision.reason}</p>
               {!lemmaDecision.accepted && <button type="button" disabled={busy || suggesting} onClick={()=>{
                 const requested=lemmaDecision.requested;manualLemma.current=requested;setLemma(requested);setForceLemma(true);
-                setAttachSense('');setAttachGroup('');setMeaning('');setContextMeaning('');setLearning(null);setAiNote('已固定手填原形，请重新请求 AI 建议，或手动填写释义。');setLemmaDecision(null);
+                setAttachSense('');setAttachGroup('');setMeaning('');setContextMeaning('');setLearning(null);setAiNote('已固定手填收录词条，请重新请求 AI 建议，或手动填写释义。');setLemmaDecision(null);
               }}>强制使用「{lemmaDecision.requested}」</button>}
             </section>}
             {aiNote && <p className="muted" role="status">{aiNote}</p>}
@@ -1665,14 +1698,16 @@ function App() {
                 placeholder="可留空，沿用通用释义" onChange={e=>setContextMeaning(e.target.value)}/></label>
               {selectedSense && <section className="word-meaning">
                 <h3>通用释义{selectedSense.lemma.trim().toLowerCase()!==selection.surface.trim().toLowerCase() &&
-                  <> <small>原形 · <b lang={currentLanguage().code}>{selectedSense.lemma}</b></small></>}</h3>
+                  <> <small>收录词条 · <b lang={currentLanguage().code}>{selectedSense.lemma}</b></small></>}</h3>
                 <p>{selectedSense.meaning}</p>
                 <SenseGlossEditor key={selectedSense.id} sense={selectedSense} ai={aiConfigured ? savedAi : undefined} busy={busy} onSave={updateSenseMeaning}/>
+                <ConnectionsPanel sense={selectedSense} readingSelection={selection} ai={aiConfigured ? savedAi : undefined} busy={busy} revision={connectionRevision} onChanged={connectionChanged} openSense={setConnectionSense} viewGraph={showGraph}/>
               </section>}
+              {!attachSense && learning?.entry_part_of_speech && <p className="muted">收录词条词性 · {learning.entry_part_of_speech}</p>}
               {!attachSense && <>
 
                 <label><span>通用释义{lemma.trim() && lemma.trim().toLowerCase()!==selection.surface.trim().toLowerCase() &&
-                  <> <small>原形 · <b lang={currentLanguage().code}>{lemma.trim()}</b></small></>}</span><textarea value={meaning} required maxLength={1200} onChange={e=>setMeaning(e.target.value)}/></label>
+                  <> <small>收录词条 · <b lang={currentLanguage().code}>{lemma.trim()}</b></small></>}</span><textarea value={meaning} required maxLength={1200} onChange={e=>setMeaning(e.target.value)}/></label>
                 <p className="muted">新义项将收录到「未归类」。</p>
               </>}
               <button className="primary full" disabled={busy || !lemma.trim()}>确认收录</button>
@@ -1685,6 +1720,7 @@ function App() {
       {mode==='library' && <main key={silFilter + ':' + silPageRevision} className="page manage">
         <header className="sil-page-header">
           <h1>{filter ? '搜索结果' : silTitle || '语义库'}</h1>
+          <button type="button" onClick={()=>setMode('wordlists')}>自定义词单</button>
           {silFilter && !filter && <button type="button" aria-expanded={showSilOrganizer}
             onClick={()=>setSilOrganizerCategory(showSilOrganizer ? null : silFilter)}>{silFilter==='unclassified' ? 'AI 推荐分类' : 'AI 审查分类'}</button>}
         </header>
@@ -1695,6 +1731,7 @@ function App() {
         <SilSenseList key={silFilter + ':' + directOnly + ':' + filter}
           directOnly={directOnly || silFilter==='unclassified'} category={silFilter} query={filter} library={lib} busy={busy}
           onCount={setAuditCount} ai={aiConfigured ? savedAi : undefined} editMeaning={updateSenseMeaning}
+          connectionRevision={connectionRevision} connectionChanged={connectionChanged} openSense={setConnectionSense} viewGraph={showGraph}
           openCategory={code=>{
             setQuery('');setFilter('');setDirectOnly(false);setSilOrganizerCategory(null);setSilFilter(code);
           }}
@@ -1707,6 +1744,9 @@ function App() {
           })}/>
       </main>}
 
+      {mode==='wordlists' && <WordlistsPage viewGraph={showGraph} onBack={()=>setMode('library')} revision={connectionRevision} ai={aiConfigured ? savedAi : undefined} busy={busy} onChanged={connectionChanged} openSense={setConnectionSense}
+        renderGloss={sense=><SenseGlossEditor sense={sense} ai={aiConfigured ? savedAi : undefined} busy={busy} onSave={updateSenseMeaning}/>}/>}
+      <div className="graph-view" hidden={mode!=='graph'}><WordGraph visible={mode==='graph'} start={graphStart} revision={connectionRevision} openSense={setConnectionSense}/></div>
       {mode==='help' && <HelpPage/>}
 
       {mode==='settings' && <main className="page manage">
@@ -1877,7 +1917,7 @@ function parseBackupPreview(value:unknown):BackupPreviewData {
     expressions:['id','lemma'],senses:['id','group_id','expression_id','meaning'],
     occurrences:['id','document_id','sense_id','surface','context']
   };
-  if (!data || typeof data.version!=='number' || ![1,2,3,4,5,6,7,8,9].includes(data.version) ||
+  if (!data || typeof data.version!=='number' || ![1,2,3,4,5,6,7,8,9,10,11].includes(data.version) ||
       !Object.entries(tables).every(([table,columns])=>{
         const rows = data[table];
         return Array.isArray(rows) && rows.every(row=>row && columns.every(key=>typeof row[key]==='string'));
@@ -1958,7 +1998,7 @@ function HelpPage() {
       <h2>2. 查词和收录</h2>
       <ol>
         <li>双击新词。配置 AI 后，右栏会自动请求语境释义、学习笔记和语义组建议。拖选短语后，可以点「请求 AI 建议」。</li>
-        <li>核对原形、释义和归组。同一意思可复用已有义项，只新增原文标注。不同意思可选「填写新义项」。</li>
+        <li>核对收录词条、释义和归组。同一意思可复用已有义项，只新增原文标注。不同意思可选「填写新义项」。</li>
         <li>点「确认收录」。以后点击原文里的标注，就能打开已保存的笔记。</li>
       </ol>
       <p>「词源与速记」是 AI 生成的学习提示，旧笔记可点「补充学习笔记」。匹配到已有组时，右栏会列出同组已收录词项。点「比较用法」，可用 AI 比较最多 12 个词项的侧重点、语气和搭配。</p>

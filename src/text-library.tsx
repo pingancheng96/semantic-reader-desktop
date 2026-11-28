@@ -1,3 +1,4 @@
+import {TextSearch,type TextSearchJump} from './text-search.js';
 import {BookCover} from './book-cover.js';
 import type {ReactNode} from 'react';
 import {React} from './runtime.js';
@@ -23,8 +24,8 @@ function showLibraryDialog(dialog:HTMLDialogElement|null) {
   if (dialog && !dialog.open) dialog.showModal();
 }
 
-export function TextLibrary({documents,recent,busy,visible,imports,open,rename,remove}:{
-  documents:DocumentItem[]; recent:Record<string,number>; busy:boolean; visible:boolean; imports:ReactNode;
+export function TextLibrary({documents,recent,busy,visible,imports,open,openSearchHit,rename,remove}:{
+  openSearchHit:(id:string,jump:TextSearchJump)=>void; documents:DocumentItem[]; recent:Record<string,number>; busy:boolean; visible:boolean; imports:ReactNode;
   remove:(id:string,done:()=>void)=>void; open:(id:string)=>void; rename:(id:string,title:string,done:()=>void)=>void;
 }) {
   const [collections,setCollections] = React.useState<Collection[]>(()=>{
@@ -179,6 +180,7 @@ export function TextLibrary({documents,recent,busy,visible,imports,open,rename,r
         <h2>{folder?.name ?? (current==='recent' ? '最近阅读' : current==='uncategorized' ? '未归类' : '全部文本')}</h2>
         {imports}
       </header>
+      <TextSearch documents={documents} visible={visible} open={openSearchHit}/>
       <div className="text-library-controls">
         <input type="search" aria-label="搜索文本" placeholder="搜索标题或网址" value={query}
           onChange={event=>setQuery(event.target.value)}/>

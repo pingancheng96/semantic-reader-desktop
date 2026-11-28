@@ -81,7 +81,8 @@ fn init_schema(db: &Db, seed: bool) -> Result<()> {
     CREATE TABLE IF NOT EXISTS epub_files (
         document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
         data TEXT NOT NULL
-    );")
+    );")?;
+    crate::connections::init(db)
 }
 
 fn migrate_context_meaning(db: &Db) -> Result<()> {
@@ -773,6 +774,7 @@ fn apply_sil(db: &Db, p: &V, manual: bool) -> Result<V> {
                 &[target.clone(),sense["expression_id"].clone(),sense["meaning"].clone()])?;
             if let Some(existing) = duplicate.first() {
                 db.query("UPDATE occurrences SET sense_id=?2 WHERE sense_id=?1", &[sense["id"].clone(),existing["id"].clone()])?;
+                crate::connections::merge(db,&sense["id"],&existing["id"])?;
                 db.write("DELETE FROM senses WHERE id=?1", &[sense["id"].clone()])?;
             } else {
                 db.write("UPDATE senses SET group_id=?2 WHERE id=?1", &[sense["id"].clone(),target.clone()])?;
@@ -960,7 +962,7 @@ fn danish_inflection_keys(word: &str) -> Vec<String> {
     keys
 }
 
-fn matching_inflections(db: &Db, word: &str) -> Result<Vec<V>> {
+pub(crate) fn matching_inflections(db: &Db, word: &str) -> Result<Vec<V>> {
     let language = crate::languages::current(db)?;
     let forms = |word:&str| match language.as_str() {
         "en"=>inflection_keys(word), "da"=>danish_inflection_keys(word), _=>vec![normalize(word)],
@@ -1289,6 +1291,7 @@ fn merge_senses(db: &Db, p: &V) -> Result<V> {
             &[sense["meaning"].clone(),sense["id"].clone()])?;
     }
     db.query("UPDATE occurrences SET sense_id=?1 WHERE sense_id=?2", &[target.clone(), source.clone()])?;
+    crate::connections::merge(db,&source,&target)?;
     db.write("DELETE FROM senses WHERE id=?1", &[source])?;
     db.write("UPDATE senses SET meaning=?1 WHERE id=?2", &[json!(meaning),target])?;
     reindex(db, &from["group_id"])?;
@@ -1311,7 +1314,7 @@ fn regroup(db: &Db, op: &str, p: &V) -> Result<V> {
     }
     let mut undo = json!({"source":source,"target":target,"operation":op,
         "source_group":group(db,&source)?,"source_vocab":vocabulary(db,&source)?,
-        "target_vocab":vocabulary(db,&target)?,"senses":[],"occurrences":[],"created_senses":[]});
+        "target_vocab":vocabulary(db,&target)?,"connections":crate::connections::snapshot(db)?,"senses":[],"occurrences":[],"created_senses":[]});
     if op == "reclassify" {
         let old = id(p, "sense_id")?;
         let meaning = json!(field(p, "meaning", 1200, true)?);
@@ -1376,6 +1379,7 @@ fn regroup(db: &Db, op: &str, p: &V) -> Result<V> {
                     "UPDATE occurrences SET sense_id=?1 WHERE sense_id=?2",
                     &[duplicate["id"].clone(), sense.clone()],
                 )?;
+                crate::connections::merge(db,&sense,&duplicate["id"])?;
                 db.write("DELETE FROM senses WHERE id=?1", &[sense])?;
             } else {
                 db.write(
@@ -1486,6 +1490,7 @@ fn undo(db: &Db) -> Result<V> {
     if u["operation"] == "split" {
         db.write("DELETE FROM semantic_groups WHERE id=?1", &[target.clone()])?;
     }
+    if !u["connections"].is_null(){crate::connections::restore_snapshot(db,&u["connections"])?;}
     reindex(db, source)?;
     reindex(db, target)?;
     db.write(
@@ -1535,6 +1540,10 @@ const BACKUP_TABLES: &[(&str, &[&str])] = &[
     ("expressions", &["id", "lemma", "normalized"]),
     ("senses", &["id", "expression_id", "group_id", "meaning"]),
     ("sense_sil", &["sense_id", "code"]),
+    ("custom_wordlists", &["id","name","normalized","description"]),
+    ("wordlist_members", &["wordlist_id","sense_id"]),
+    ("sense_relations", &["a_id","b_id","kind","note"]),
+    ("relation_order", &["source_id","target_id","kind","position"]),
     (
         "occurrences",
         &[
@@ -1552,7 +1561,7 @@ const BACKUP_TABLES: &[(&str, &[&str])] = &[
 ];
 
 pub fn backup_data(db: &Db) -> Result<V> {
-    let mut data = json!({"version":9,"language":crate::languages::current(db)?});
+    let mut data = json!({"version":11,"language":crate::languages::current(db)?});
     for &(table, _) in BACKUP_TABLES {
         data[table] = json!(db.query(&format!("SELECT * FROM {table}"), &[])?);
     }
@@ -1580,7 +1589,7 @@ fn restore(db: &Db, p: &V) -> Result<V> {
     if p["language"].as_str().unwrap_or("en") != crate::languages::current(db)? {
         return Err("备份语言与当前学习空间不一致".into());
     }
-    if !matches!(p["version"].as_u64(), Some(1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9)) {
+    if !matches!(p["version"].as_u64(), Some(1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11)) {
         return Err("JSON 导出版本不兼容".into());
     }
     let defaults = db.query("SELECT pristine FROM tag_defaults WHERE id=1", &[])?;
@@ -1604,6 +1613,8 @@ fn restore(db: &Db, p: &V) -> Result<V> {
         if table == "tag_scopes" && p["version"].as_u64().unwrap_or(0) < 6 {
             continue;
         }
+        if table=="relation_order" && p["version"].as_u64().unwrap_or(0)<11 {continue;}
+        if matches!(table,"custom_wordlists"|"wordlist_members"|"sense_relations") && p["version"].as_u64().unwrap_or(0)<10 {continue;}
         if matches!(table,"epub_files"|"sense_sil") && p[table].is_null() { continue; }
         let rows = p[table]
             .as_array()
@@ -1617,7 +1628,7 @@ fn restore(db: &Db, p: &V) -> Result<V> {
             let values = columns
                 .iter()
                 .map(|&col| {
-                    if matches!(col, "start" | "end" | "page" | "offset") {
+                    if matches!(col, "start" | "end" | "page" | "offset") || (table=="relation_order" && col=="position") {
                         return row[col]
                             .as_i64()
                             .map(|n| json!(n))
@@ -1694,6 +1705,7 @@ fn restore(db: &Db, p: &V) -> Result<V> {
                     Ok(json!(text))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            if table=="custom_wordlists" && row["normalized"]!=row["name"].as_str().map(|text|text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()).map(V::String).unwrap_or(V::Null) {return Err("词单名称索引无效".into());}
             if table == "occurrences" {
                 let (doc, start, end, surface, context) = selection(db, row)?;
                 if row["surface"] != surface || row["context"] != context ||
@@ -1746,6 +1758,8 @@ fn delete_sense(db: &Db, key: &V) -> Result<()> {
 }
 
 pub fn run(db: &Db, op: &str, p: &V) -> Result<V> {
+    if op.starts_with("relation_") || op.starts_with("wordlist") || op=="sense_connections" {return crate::connections::run(db,op,p);}
+
     match op {
         "list" => {
             let q = field(p, "q", 200, false)?;
@@ -1828,6 +1842,7 @@ pub fn run(db: &Db, op: &str, p: &V) -> Result<V> {
             }
             Ok(json!(categories))
         }
+        "text_search" => crate::text_search::search(db,p),
         "sil_senses" => {
             let code = field(p,"code",32,false)?;
             let query = field(p,"q",200,false)?;
@@ -2103,6 +2118,209 @@ mod tests {
         data["lemma"] = json!("plunge");
         data["meaning"] = json!(meaning);
         run(db, "annotate", &data).unwrap()
+    }
+
+
+    #[test]
+    fn generated_recommendations_match_local_senses_and_refresh_cached_words(){
+        let db=memory();let group=create(&db,"Generated");let mut ids=Vec::new();
+        for (word,meaning) in [("dock","码头"),("quay","岸边码头"),("quay","装卸平台")]{
+            let normalized=json!(normalize(word));
+            let existing=db.query("SELECT id FROM expressions WHERE normalized=?1",&[normalized.clone()]).unwrap();
+            let expression=existing.first().map(|row|row["id"].clone()).unwrap_or_else(||{
+                let id=json!(uuid::Uuid::new_v4().to_string());db.write("INSERT INTO expressions VALUES(?1,?2,?3)",&[id.clone(),json!(word),normalized]).unwrap();id
+            });
+            let id=json!(uuid::Uuid::new_v4().to_string());db.write("INSERT INTO senses VALUES(?1,?2,?3,?4)",&[id.clone(),expression,group.clone(),json!(meaning)]).unwrap();ids.push(id);
+        }
+        let p=json!({"id":ids[0],"kind":"synonym","endpoint":"http://127.0.0.1/chat/completions","model":"mock"});
+        let input=crate::connections::generation_input(&db,&p).unwrap();
+        assert!(input.get("candidates").is_none());assert_eq!(input["source"]["meaning"],"码头");
+        let words=json!(["quays","quay","missing"]);
+        let result=crate::connections::match_generated(&db,&p,&words).unwrap();
+        assert_eq!(result["choices"].as_array().unwrap().len(),2);assert_eq!(result["unmatched"],json!(["missing"]));
+        crate::connections::save_generated_cache(&db,&p,&input,&words).unwrap();
+        assert_eq!(crate::connections::generated_cache(&db,&p,&input).unwrap().unwrap(),words);
+        let expression=json!(uuid::Uuid::new_v4().to_string());let added=json!(uuid::Uuid::new_v4().to_string());
+        db.write("INSERT INTO expressions VALUES(?1,'missing','missing')",&[expression.clone()]).unwrap();
+        db.write("INSERT INTO senses VALUES(?1,?2,?3,'新收录')",&[added.clone(),expression,group]).unwrap();
+        let result=crate::connections::match_generated(&db,&p,&words).unwrap();assert_eq!(result["choices"].as_array().unwrap().len(),3);
+        run(&db,"relation_save",&json!({"id":ids[0],"rows":[{"target_id":ids[1],"kind":"synonym"}]})).unwrap();
+        assert_eq!(crate::connections::match_generated(&db,&p,&json!(["quay"])).unwrap()["choices"].as_array().unwrap().len(),1);
+        db.write("UPDATE senses SET meaning='停泊设施' WHERE id=?1",&[ids[0].clone()]).unwrap();
+        let changed=crate::connections::generation_input(&db,&p).unwrap();
+        assert!(crate::connections::generated_cache(&db,&p,&changed).unwrap().is_none());
+        assert!(crate::connections::save_generated_cache(&db,&p,&input,&words).is_err());
+        let other=memory();let other_p=json!({"id":added,"kind":"synonym"});
+        assert!(crate::connections::generation_input(&other,&other_p).is_err());
+    }
+
+    #[test]
+    fn relation_copy_all_kinds_excludes_self_duplicates_and_preserves_existing_notes(){
+        let db=memory();let group=create(&db,"Copy relations");let mut ids=Vec::new();
+        for word in ["target","source","existing","new","indirect"] {
+            let expression=json!(uuid::Uuid::new_v4().to_string());let sense=json!(uuid::Uuid::new_v4().to_string());
+            db.write("INSERT INTO expressions VALUES(?1,?2,?2)",&[expression.clone(),json!(word)]).unwrap();
+            db.write("INSERT INTO senses VALUES(?1,?2,?3,?4)",&[sense.clone(),expression,group.clone(),json!(word)]).unwrap();ids.push(sense);
+        }
+        let(a,b,c,d,e)=(&ids[0],&ids[1],&ids[2],&ids[3],&ids[4]);
+        for kind in ["synonym","antonym","family","root","spelling","sound"]{
+            run(&db,"relation_save",&json!({"id":b,"rows":[{"target_id":a,"kind":kind},{"target_id":c,"kind":kind},{"target_id":d,"kind":kind}]})).unwrap();
+            run(&db,"relation_save",&json!({"id":a,"rows":[{"target_id":c,"kind":kind,"note":"保留备注"}]})).unwrap();
+            run(&db,"relation_save",&json!({"id":c,"rows":[{"target_id":e,"kind":kind}]})).unwrap();
+            let preview=run(&db,"relation_copy_preview",&json!({"id":a,"source_id":b,"kind":kind})).unwrap();
+            assert_eq!(preview["rows"].as_array().unwrap().len(),1);assert_eq!(preview["rows"][0]["target_id"],*d);
+            assert!(run(&db,"relation_copy",&json!({"id":a,"source_id":b,"kind":kind,"target_ids":[d,e]})).is_err());
+            run(&db,"relation_copy",&json!({"id":a,"source_id":b,"kind":kind,"target_ids":[d,d]})).unwrap();
+            run(&db,"relation_copy",&json!({"id":a,"source_id":b,"kind":kind,"target_ids":[d]})).unwrap();
+            let result=run(&db,"sense_connections",&json!({"id":a})).unwrap();
+            let rows:Vec<_>=result["relations"].as_array().unwrap().iter().filter(|row|row["kind"]==kind).collect();
+            assert_eq!(rows.len(),3);assert_eq!(rows.last().unwrap()["target_id"],*d);
+            assert_eq!(rows.iter().find(|row|row["target_id"]==*c).unwrap()["note"],"保留备注");
+            assert!(!rows.iter().any(|row|row["target_id"]==*e));
+            let graph=run(&db,"relation_graph",&json!({"id":a})).unwrap();
+            assert_eq!(graph["sense"]["id"],*a);
+            assert!(!graph["relations"].as_array().unwrap().iter().any(|row|row["target_id"]==*e));
+            assert_eq!(graph["link_count"],0);
+
+            assert!(run(&db,"relation_copy_preview",&json!({"id":a,"source_id":a,"kind":kind})).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_relation_tables_migrate_to_word_families_without_losing_order(){
+        let db=memory();let group=create(&db,"Family");
+        let expression=json!(uuid::Uuid::new_v4().to_string());let a=json!(uuid::Uuid::new_v4().to_string());let b=json!(uuid::Uuid::new_v4().to_string());
+        db.write("INSERT INTO expressions VALUES(?1,'go','go')",&[expression.clone()]).unwrap();
+        for (id,meaning) in [(&a,"去"),(&b,"前往")]{db.write("INSERT INTO senses VALUES(?1,?2,?3,?4)",&[id.clone(),expression.clone(),group.clone(),json!(meaning)]).unwrap();}
+        db.batch("DROP TABLE relation_order;DROP TABLE sense_relations;").unwrap();
+        db.batch(&include_str!("connections.sql").replace("'antonym','family','root'","'antonym'")).unwrap();
+        run(&db,"relation_save",&json!({"id":a,"rows":[{"target_id":b,"kind":"synonym"}]})).unwrap();
+        run(&db,"relation_reorder",&json!({"id":a,"kind":"synonym","target_ids":[b]})).unwrap();
+        crate::connections::init(&db).unwrap();crate::connections::init(&db).unwrap();
+        let rows=run(&db,"sense_connections",&json!({"id":a})).unwrap();assert_eq!(rows["relations"][0]["target_id"],b);
+        assert_eq!(db.one("SELECT count(*) AS count FROM relation_order",&[]).unwrap()["count"],1);
+        run(&db,"relation_save",&json!({"id":a,"rows":[{"target_id":b,"kind":"family"}]})).unwrap();
+        run(&db,"relation_reorder",&json!({"id":a,"kind":"family","target_ids":[b]})).unwrap();
+        run(&db,"relation_save",&json!({"id":a,"rows":[{"target_id":b,"kind":"root"}]})).unwrap();
+        run(&db,"relation_reorder",&json!({"id":a,"kind":"root","target_ids":[b]})).unwrap();
+
+        assert_eq!(run(&db,"sense_connections",&json!({"id":b})).unwrap()["relations"].as_array().unwrap().len(),3);
+    }
+
+    #[test]
+    fn word_recommendation_batches_cover_words_and_keep_all_senses_together(){
+        let db=memory();let group=create(&db,"Word batch");let mut source=V::Null;
+        for index in 0..405{
+            let expression=json!(uuid::Uuid::new_v4().to_string());let sense=json!(uuid::Uuid::new_v4().to_string());let word=format!("word{index}");
+            db.write("INSERT INTO expressions VALUES(?1,?2,?2)",&[expression.clone(),json!(word)]).unwrap();
+            db.write("INSERT INTO senses VALUES(?1,?2,?3,'meaning')",&[sense.clone(),expression.clone(),group.clone()]).unwrap();
+            if index==0{source=sense;}
+            if index==1{db.write("INSERT INTO senses VALUES(?1,?2,?3,'second sense')",&[json!(uuid::Uuid::new_v4().to_string()),expression,group.clone()]).unwrap();}
+        }
+        let mut cursor=V::Null;let mut seen=std::collections::HashSet::new();let mut batches=0;let mut total=0;
+        loop{
+            let batch=crate::connections::recommendation_batch(&db,&json!({"id":source,"kind":"synonym","cursor":cursor})).unwrap();batches+=1;
+            let mut local=std::collections::HashSet::new();
+            for row in batch["candidates"].as_array().unwrap(){total+=1;local.insert(row["lemma"].as_str().unwrap().to_owned());}
+            for word in local{assert!(seen.insert(word));}
+            cursor=batch["next"].clone();if cursor.is_null(){break;}
+        }
+        assert_eq!(batches,2);assert_eq!(seen.len(),404);assert_eq!(total,405);
+    }
+
+    #[test]
+    fn sense_connections_are_symmetric_atomic_and_preserved_in_backup() {
+        let db=memory();
+        let doc=import(&db,"Relations","txt","hot cold warm").unwrap();
+        for (start,end,lemma,meaning) in [(0,3,"hot","热"),(4,8,"cold","冷"),(9,13,"warm","暖")] {
+            run(&db,"annotate",&json!({"document_id":doc,"start":start,"end":end,"lemma":lemma,"meaning":meaning,"ungrouped_capture":true})).unwrap();
+        }
+        let marks=run(&db,"document",&json!({"id":doc})).unwrap();
+        let a=marks["marks"][0]["sense_id"].clone();let b=marks["marks"][1]["sense_id"].clone();let c=marks["marks"][2]["sense_id"].clone();
+        let comparison=crate::connections::comparison_input(&db,&json!({"id":a,"target_id":b,"context_id":marks["marks"][0]["id"]})).unwrap();
+        assert_eq!(comparison["source"]["lemma"],"hot");assert_eq!(comparison["target"]["lemma"],"cold");assert_eq!(comparison["context"]["surface"],"hot");
+        let current=crate::connections::comparison_all_input(&db,&json!({"id":a,"target_ids":[b,c],"reading_selection":{"document_id":doc,"start":9,"end":13}})).unwrap();
+        assert_eq!(current["context"]["surface"],"warm");assert_eq!(current["targets"].as_array().unwrap().len(),2);
+        assert!(crate::connections::comparison_all_input(&db,&json!({"id":a,"target_ids":[b],"reading_selection":{"document_id":doc,"start":900,"end":904}})).is_err());
+
+        assert!(crate::connections::comparison_input(&db,&json!({"id":a,"target_id":b,"context_id":marks["marks"][1]["id"]})).is_err());
+
+        run(&db,"relation_save",&json!({"id":a,"rows":[{"target_id":b,"kind":"antonym","note":"温度"}]})).unwrap();
+        run(&db,"relation_save",&json!({"id":b,"rows":[{"target_id":a,"kind":"antonym","note":"冷与热"}]})).unwrap();
+        assert_eq!(run(&db,"sense_connections",&json!({"id":a})).unwrap()["relations"][0]["note"],"冷与热");
+        assert_eq!(run(&db,"sense_connections",&json!({"id":b})).unwrap()["relations"][0]["target_id"],a);
+        assert!(run(&db,"relation_save",&json!({"id":a,"rows":[{"target_id":a,"kind":"synonym"}]})).is_err());
+        let missing=json!(uuid::Uuid::new_v4().to_string());
+        assert!(run(&db,"relation_save",&json!({"id":a,"rows":[{"target_id":c,"kind":"synonym"},{"target_id":missing,"kind":"synonym"}]})).is_err());
+        assert_eq!(run(&db,"sense_connections",&json!({"id":a})).unwrap()["relations"].as_array().unwrap().len(),1);
+        let list=run(&db,"wordlist_save",&json!({"name":"Temperature"})).unwrap();
+        let other=run(&db,"wordlist_save",&json!({"name":"Daily words"})).unwrap();
+        assert!(run(&db,"wordlist_save",&json!({"name":" temperature "})).is_err());
+        for id in [&list,&other] {
+            run(&db,"wordlist_membership",&json!({"wordlist_id":id,"sense_ids":[a,b]})).unwrap();
+            run(&db,"wordlist_membership",&json!({"wordlist_id":id,"sense_ids":[a]})).unwrap();
+        }
+        assert!(run(&db,"wordlist_membership",&json!({"wordlist_id":list,"sense_ids":[c,missing]})).is_err());
+        assert_eq!(run(&db,"wordlist_members",&json!({"id":list})).unwrap().as_array().unwrap().len(),2);
+        for kind in ["synonym","antonym","family","root","spelling","sound"] {
+            run(&db,"relation_save",&json!({"id":a,"rows":[{"target_id":b,"kind":kind},{"target_id":c,"kind":kind}]})).unwrap();
+            run(&db,"relation_reorder",&json!({"id":a,"kind":kind,"target_ids":[c,b]})).unwrap();
+            let detail=run(&db,"sense_connections",&json!({"id":a})).unwrap();
+            let ordered:Vec<_>=detail["relations"].as_array().unwrap().iter().filter(|row|row["kind"]==kind).collect();
+            assert_eq!(ordered[0]["target_id"],c);assert_eq!(ordered[1]["target_id"],b);
+            assert!(run(&db,"relation_reorder",&json!({"id":a,"kind":kind,"target_ids":[b,b]})).is_err());
+            assert!(run(&db,"relation_reorder",&json!({"id":a,"kind":kind,"target_ids":[b]})).is_err());
+        }
+        let backup=backup_data(&db).unwrap();assert_eq!(backup["version"],11);
+        let restored=memory();run(&restored,"restore",&backup).unwrap();
+        let restored_order=run(&restored,"sense_connections",&json!({"id":a})).unwrap();
+        assert_eq!(restored_order["relations"][0]["target_id"],c);
+        assert_eq!(backup["relation_order"].as_array().unwrap().len(),12);
+        let mut version10=backup.clone();version10["version"]=json!(10);version10.as_object_mut().unwrap().remove("relation_order");
+        let previous=memory();run(&previous,"restore",&version10).unwrap();
+        assert_eq!(previous.one("SELECT count(*) AS count FROM relation_order",&[]).unwrap()["count"],0);
+
+        assert_eq!(run(&restored,"sense_connections",&json!({"id":a})).unwrap()["memberships"].as_array().unwrap().len(),2);
+        assert_eq!(run(&restored,"sense_connections",&json!({"id":b})).unwrap()["relations"][0]["target_id"],a);
+        run(&restored,"wordlist_delete",&json!({"id":list})).unwrap();
+        run(&restored,"relation_delete",&json!({"id":b,"target_id":a,"kind":"antonym"})).unwrap();
+        assert_eq!(run(&restored,"document",&json!({"id":doc})).unwrap()["marks"].as_array().unwrap().len(),3);
+        assert_eq!(run(&restored,"sense_connections",&json!({"id":a})).unwrap()["memberships"].as_array().unwrap().len(),1);
+        let mut old=backup.clone();old["version"]=json!(9);
+        let legacy=memory();run(&legacy,"restore",&old).unwrap();
+        assert!(run(&legacy,"wordlists",&V::Null).unwrap().as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn connection_merge_and_recommendation_cursor_keep_valid_endpoints() {
+        let db=memory();let group=create(&db,"Test");
+        let expression=json!(uuid::Uuid::new_v4().to_string());
+        db.write("INSERT INTO expressions VALUES(?1,'test','test')",&[expression.clone()]).unwrap();
+        let ids:Vec<V>=(0..84).map(|_|json!(uuid::Uuid::new_v4().to_string())).collect();
+        for (i,id) in ids.iter().enumerate(){db.write("INSERT INTO senses VALUES(?1,?2,?3,?4)",&[id.clone(),expression.clone(),group.clone(),json!(format!("meaning {i}"))]).unwrap();}
+        let list=run(&db,"wordlist_save",&json!({"name":"Merged"})).unwrap();
+        run(&db,"wordlist_membership",&json!({"wordlist_id":list,"sense_ids":[ids[0],ids[1]]})).unwrap();
+        run(&db,"relation_save",&json!({"id":ids[0],"rows":[{"target_id":ids[1],"kind":"synonym"},{"target_id":ids[2],"kind":"synonym"}]})).unwrap();
+        run(&db,"relation_save",&json!({"id":ids[1],"rows":[{"target_id":ids[2],"kind":"synonym"}]})).unwrap();
+        run(&db,"sense_merge",&json!({"source":ids[0],"target":ids[1],"meaning":"merged"})).unwrap();
+        assert_eq!(run(&db,"wordlist_members",&json!({"id":list})).unwrap().as_array().unwrap().len(),1);
+        let connected=run(&db,"sense_connections",&json!({"id":ids[1]})).unwrap();
+        assert_eq!(connected["relations"].as_array().unwrap().len(),1);
+        assert_eq!(connected["relations"][0]["target_id"],ids[2]);
+        let mut cursor=V::Null;let mut seen=std::collections::HashSet::new();
+        loop{
+            let batch=crate::connections::recommendation_batch(&db,&json!({"id":ids[1],"kind":"synonym","cursor":cursor})).unwrap();
+            for row in batch["candidates"].as_array().unwrap(){assert!(seen.insert(row["id"].as_str().unwrap().to_owned()));assert_ne!(row["id"],ids[1]);assert_ne!(row["id"],ids[2]);}
+            cursor=batch["next"].clone();if cursor.is_null(){break;}
+        }
+        assert_eq!(seen.len(),81);
+        let batch=json!({"kind":"synonym","candidates":[{"id":ids[2],"lemma":"test","meaning":"stored"}]});
+        let checked=crate::ai::checked_relation_choices(&json!({"words":["test"]}),&batch).unwrap();
+        assert_eq!(checked[0]["meaning"],"stored");
+        assert!(crate::ai::checked_relation_choices(&json!({"words":["missing"]}),&batch).is_err());
+        assert!(crate::ai::checked_relation_choices(&json!([]),&batch).unwrap().as_array().unwrap().is_empty());
+        assert!(crate::ai::checked_relation_choices(&json!({"words":["test"]}),&batch).is_ok());
+        assert!(crate::connections::recommendation_batch(&db,&json!({"id":ids[1],"kind":"synonym"})).unwrap().get("contexts").is_none());
     }
 
     #[test]

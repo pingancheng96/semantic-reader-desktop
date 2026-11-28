@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai;
+mod connections;
+mod text_search;
 mod languages;
 mod epub;
 mod kokoro;
@@ -136,6 +138,55 @@ async fn request(state: State<'_, Database>, op: String, payload: Value) -> Resu
                 Ok::<_, String>((rows, ai::request_key(&shared, &params)?))
             }).await.map_err(|_| "无法读取当前分类")??;
             ai::audit_sil(&payload, key, rows).await
+        }
+        "relation_compare_all"=>{
+            let params=payload.clone();
+            let (input,key)=tauri::async_runtime::spawn_blocking(move || {
+                let db=Db::open(&path)?;Ok::<_,String>((db.snapshot(||connections::comparison_all_input(&db,&params))?,ai::request_key(&shared,&params)?))
+            }).await.map_err(|_|"读取近义词比较语境失败")??;
+            ai::compare_all_relations(&payload,key,input).await
+        }
+        "relation_compare"=>{
+            let params=payload.clone();
+            let (input,key)=tauri::async_runtime::spawn_blocking(move || {
+                let db=Db::open(&path)?;Ok::<_,String>((db.snapshot(||connections::comparison_input(&db,&params))?,ai::request_key(&shared,&params)?))
+            }).await.map_err(|_|"读取比较语境失败")??;
+            ai::compare_relations(&payload,key,input).await
+        }
+        "relation_generate"=>{
+            let params=payload.clone();let read_path=path.clone();
+            let (input,cached)=tauri::async_runtime::spawn_blocking(move || {
+                let db=Db::open(&read_path)?;db.snapshot(||{
+                    let input=connections::generation_input(&db,&params)?;
+                    let cached=if params["refresh"]==true{None}else{connections::generated_cache(&db,&params,&input)?};
+                    Ok::<_,String>((input,cached))
+                })
+            }).await.map_err(|_|"读取候选缓存失败")??;
+            let was_cached=cached.is_some();
+            let (words,usage)=match cached {
+                Some(words)=>(words,Value::Null),
+                None=>{
+                    let key=ai::request_key(&shared,&payload)?;
+                    ai::generate_relation_words(&payload,key,&input).await?
+                }
+            };
+            let params=payload.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let db=Db::open(&path)?;
+                db.transaction(||{
+                    if connections::generation_input(&db,&params)?!=input{return Err("当前词条或释义已变化，请重新推荐".into());}
+                    if !was_cached{connections::save_generated_cache(&db,&params,&input,&words)?;}
+                    let mut result=connections::match_generated(&db,&params,&words)?;
+                    result["cached"]=Value::Bool(was_cached);result["usage"]=usage;Ok(result)
+                })
+            }).await.map_err(|_|"本地匹配候选词失败")?
+        }
+        "relation_recommend"=>{
+            let params=payload.clone();
+            let (batch,key)=tauri::async_runtime::spawn_blocking(move || {
+                let db=Db::open(&path)?;Ok::<_,String>((db.snapshot(||connections::recommendation_batch(&db,&params))?,ai::request_key(&shared,&params)?))
+            }).await.map_err(|_|"读取词项关联候选失败")??;
+            ai::recommend_relations(&payload,key,batch).await
         }
         "sense_gloss_suggest" => {
             let params=payload.clone();
@@ -773,7 +824,7 @@ mod tests {
             use std::io::{Read,Write};
             let base=json!({"lemma":"manger","meaning":"吃东西","context_meaning":"当时正在吃饭","sense_id":null,"group_id":null,"confidence":0.9,
                 "learning":{"part_of_speech":"动词","usage_note":"过去时","example":"Ils mangeaient.","related":[]}});
-            for index in 0..8 {
+            for index in 0..11 {
                 let deadline=std::time::Instant::now()+std::time::Duration::from_secs(15);
                 let mut stream=loop {
                     match listener.accept() {Ok((stream,_))=>break stream,Err(error) if error.kind()==std::io::ErrorKind::WouldBlock=>{
@@ -781,6 +832,7 @@ mod tests {
                         std::thread::sleep(std::time::Duration::from_millis(10));
                     },Err(error)=>panic!("{error}")}
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
                 let mut headers=Vec::new();let mut byte=[0];
                 while !headers.ends_with(b"\r\n\r\n") {stream.read_exact(&mut byte).unwrap();headers.push(byte[0]);assert!(headers.len()<16000);}
@@ -790,7 +842,7 @@ mod tests {
                 let input:Value=serde_json::from_slice(&body).unwrap();
                 let content:Value=serde_json::from_str(input["messages"][1]["content"].as_str().unwrap()).unwrap();
                 if index==0 || index==6 || index==7 {assert!(content["existing_senses"].as_array().unwrap().is_empty());}
-                else if index!=5 {assert_eq!(content["existing_senses"][0]["id"],expected);}
+                else if index!=5 && index<8 {assert_eq!(content["existing_senses"][0]["id"],expected);}
                 let mut answer=base.clone();
                 if index==1 {answer=json!({"sense_id":expected});}
                 if index==2 || index==3 || index==4 {answer["sense_id"]=expected.clone();}
@@ -798,6 +850,20 @@ mod tests {
                 if index==6 || index==7 {assert_eq!(content["force_lemma"],true);assert_eq!(content["user_lemma"],"mangeaient");}
                 if index==7 {answer["lemma"]=json!("mangeaient");}
                 if index==3 {assert_eq!(content["user_lemma"],"manger");}
+                if index==8 {
+                    assert_eq!(content["user_lemma"],"ominous");assert_eq!(content["selected_text"],"ominously");
+                    answer=json!({"lemma":"ominous","meaning":"不祥地","context_meaning":"不祥地","sense_id":null,"group_id":null,"confidence":0.9,
+                        "learning":{"part_of_speech":"副词","usage_note":"修饰动作","example":"Clouds gathered ominously.","related":[]}});
+                }
+                if index==9 {
+                    assert_eq!(content["entry"],"ominous");assert!(content.get("selected_text").is_none());
+                    answer=json!({"lemma":"ominous","meaning":"不祥的；令人不安的","entry_part_of_speech":"形容词"});
+                }
+
+                if index==10 {
+                    assert_eq!(content["source"]["lemma"],"ominous");assert!(content.get("candidate_words").is_none());assert!(content.get("context").is_none());
+                    answer=json!({"words":["foreboding","ominously"]});
+                }
                 let payload=json!({"choices":[{"message":{"content":answer.to_string()}}],"usage":{"total_tokens":10}}).to_string();
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",payload.len(),payload).unwrap();
             }
@@ -819,6 +885,19 @@ mod tests {
         assert_eq!(response["lemma_decision"]["accepted"],false);assert_eq!(response["lemma_decision"]["reason"],"原文是过去时变形，词典原形为 manger。");assert_eq!(response["usage"]["total_tokens"],20);
         let response=call("suggest",json!({"language":"fr","document_id":decision_doc,"start":0,"end":10,"surface":"mangeaient","user_lemma":"mangeaient","force_lemma":true,"ungrouped_capture":true,"endpoint":endpoint,"model":"mock"}));
         assert_eq!(response["suggestion"]["lemma"],"mangeaient");assert_eq!(response["lemma_decision"]["forced"],true);assert_eq!(response["lemma_decision"]["accepted"],true);assert_eq!(response["usage"]["total_tokens"],20);
+        let adjective_doc=call("import",json!({"language":"en","title":"Chosen adjective entry","format":"txt","content":"ominously"}));
+        let response=call("suggest",json!({"language":"en","document_id":adjective_doc,"start":0,"end":9,"surface":"ominously","user_lemma":"ominous","force_lemma":true,"ungrouped_capture":true,"endpoint":endpoint,"model":"mock"}));
+        assert_eq!(response["suggestion"]["lemma"],"ominous");assert_eq!(response["suggestion"]["meaning"],"不祥的；令人不安的");
+        assert_eq!(response["suggestion"]["context_meaning"],"不祥地");assert_eq!(response["suggestion"]["learning"]["part_of_speech"],"副词");
+        assert_eq!(response["suggestion"]["learning"]["entry_part_of_speech"],"形容词");assert_eq!(response["usage"]["total_tokens"],20);
+        call("annotate",json!({"language":"en","document_id":adjective_doc,"start":0,"end":9,"lemma":"ominous","meaning":"不祥的；令人不安的","ungrouped_capture":true}));
+        let source=call("document",json!({"language":"en","id":adjective_doc}))["marks"][0]["sense_id"].clone();
+        let generated=call("relation_generate",json!({"language":"en","id":source,"kind":"synonym","endpoint":endpoint,"model":"mock"}));
+        assert_eq!(generated["cached"],false);assert_eq!(generated["usage"]["total_tokens"],10);
+        let candidate_doc=call("import",json!({"language":"en","title":"New vocabulary","format":"txt","content":"foreboding"}));
+        call("annotate",json!({"language":"en","document_id":candidate_doc,"start":0,"end":10,"lemma":"foreboding","meaning":"令人不安的","ungrouped_capture":true}));
+        let cached=call("relation_generate",json!({"language":"en","id":source,"kind":"synonym","endpoint":endpoint,"model":"mock"}));
+        assert_eq!(cached["cached"],true);assert!(cached["usage"].is_null());assert_eq!(cached["choices"][0]["lemma"],"foreboding");
         server.join().unwrap();
         let _=std::fs::remove_dir_all(path.with_file_name("languages"));
         drop(window);

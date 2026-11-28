@@ -1,3 +1,4 @@
+import type {TextSearchJump} from './text-search.js';
 import {currentLanguage} from './languages.js';
 import {ReaderToolbar} from './reader-toolbar.js';
 import {ReaderNavigation, readReaderPreference, saveReaderPreference, type ReaderNavigationState} from './reader-navigation.js';
@@ -174,8 +175,8 @@ function pageHighlights(layer:HTMLElement, offset:number, native:Map<number,PdfW
   });
 }
 
-export function PdfReader<M extends Mark>({id,marks,focused,selection,visible,toolbar,navigation,onMark,onSelect,onClearSelection}: {
-  id:string;marks:M[];focused:string;selection:Selection|null;visible:boolean;toolbar:HTMLElement|null;navigation:ReaderNavigationState;onMark:(mark:M)=>void;
+export function PdfReader<M extends Mark>({id,marks,focused,searchJump,selection,visible,toolbar,navigation,onMark,onSelect,onClearSelection}: {
+  id:string;marks:M[];focused:string;searchJump?:TextSearchJump|null;selection:Selection|null;visible:boolean;toolbar:HTMLElement|null;navigation:ReaderNavigationState;onMark:(mark:M)=>void;
   onSelect:(selection:Selection,doubleClick:boolean)=>void;onClearSelection:()=>void;
 }) {
   const [pdf,setPdf] = useState<PDFDocumentProxy|null>(null);
@@ -380,6 +381,15 @@ export function PdfReader<M extends Mark>({id,marks,focused,selection,visible,to
 
   const matches = useMemo(()=>pages.flatMap(item=>articleMatches([[{start:item.offset,text:item.text}]],query)
     .map(hit=>({...hit,page:item.page}))),[pages,query]);
+  const jumpApplied=useRef<number|null>(null);
+  useEffect(()=>{
+    if(!searchJump || !pdf || !visible || jumpApplied.current===searchJump.token)return;
+    if(searchJump.page)setPage(searchJump.page);
+    const hits=pages.flatMap(item=>articleMatches([[{start:item.offset,text:item.text}]],searchJump.query));
+    const index=hits.findIndex(hit=>hit.start===searchJump.start);
+    if(index<0)return;
+    jumpApplied.current=searchJump.token;setQuery(searchJump.query);setMatch(index);setFind(true);
+  },[searchJump,pdf,visible,pages]);
   const active = matches[match%Math.max(1,matches.length)];
   useEffect(()=>{if(active) setPage(active.page);},[active]);
   useEffect(()=>{

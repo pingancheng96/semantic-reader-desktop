@@ -41,6 +41,7 @@ pub fn backup_all(root: &Path) -> Result<Value> {
         let path = path(root,code)?;
         if !path.is_file() { continue; }
         let db = Db::open(&path)?;
+        store::init(&db)?;
         spaces.push(db.snapshot(||store::backup_data(&db))?);
     }
     Ok(json!({"version":1,"kind":"semantic-reader-languages","spaces":spaces}))
