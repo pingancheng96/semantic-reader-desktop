@@ -1,3 +1,4 @@
+import {annotationSegments} from './annotations.js';
 import type {TextSearchJump} from './text-search.js';
 import {currentLanguage} from './languages.js';
 import {ReaderToolbar} from './reader-toolbar.js';
@@ -176,7 +177,7 @@ function pageHighlights(layer:HTMLElement, offset:number, native:Map<number,PdfW
 }
 
 export function PdfReader<M extends Mark>({id,marks,focused,searchJump,selection,visible,toolbar,navigation,onMark,onSelect,onClearSelection}: {
-  id:string;marks:M[];focused:string;searchJump?:TextSearchJump|null;selection:Selection|null;visible:boolean;toolbar:HTMLElement|null;navigation:ReaderNavigationState;onMark:(mark:M)=>void;
+  id:string;marks:M[];focused:string;searchJump?:TextSearchJump|null;selection:Selection|null;visible:boolean;toolbar:HTMLElement|null;navigation:ReaderNavigationState;onMark:(mark:M|M[])=>void;
   onSelect:(selection:Selection,doubleClick:boolean)=>void;onClearSelection:()=>void;
 }) {
   const [pdf,setPdf] = useState<PDFDocumentProxy|null>(null);
@@ -408,10 +409,15 @@ export function PdfReader<M extends Mark>({id,marks,focused,searchJump,selection
   }
   useArticleSearchShortcut(visible,openSearch);
   useEffect(()=>{if(find) input.current?.focus({preventScroll:true});},[find]);
+  const annotationGroups=useRef(new Map<string,M[]>());
   const highlights = useMemo(()=>{
+    annotationGroups.current.clear();
     if (!indexed || !textHost.current || !paint || renderedPage.current!==page) return [];
-    const positions = marks.filter(mark=>mark.start>=indexed.offset && mark.start<indexed.offset+indexed.text.length)
-      .map(mark=>({...mark,hit:false}));
+    const positions = annotationSegments(marks,indexed.offset,indexed.offset+indexed.text.length).filter(segment=>segment.marks.length).map(segment=>{
+      const id=`annotation:${segment.start}:${segment.end}`;
+      annotationGroups.current.set(id,segment.marks);
+      return {id,start:segment.start,end:segment.end,hit:false};
+    });
     const selected = selection?.document_id===id && selection.start>=indexed.offset &&
       selection.end<=indexed.offset+indexed.text.length ? [{...selection,id:'selection',hit:false,selected:true}] : [];
     return pageHighlights(textHost.current,indexed.offset,nativeBoxes.current,[
@@ -483,9 +489,10 @@ export function PdfReader<M extends Mark>({id,marks,focused,searchJump,selection
     const rect = sheet.getBoundingClientRect();
     const scale = rect.width/Number.parseFloat(sheet.style.width);
     const x = (clientX-rect.left)/scale, y = (clientY-rect.top)/scale;
-    const hit = highlights.find(item=>!item.hit && !item.selected && x>=item.left &&
+    const hits = highlights.filter(item=>!item.hit && !item.selected && x>=item.left &&
       x<=item.left+item.width && y>=item.top && y<=item.top+item.height);
-    return hit && marks.find(mark=>mark.id===hit.id);
+    const found=[...new Map(hits.flatMap(hit=>annotationGroups.current.get(hit.id) ?? []).map(mark=>[mark.id,mark])).values()].sort((a,b)=>(a.end-a.start)-(b.end-b.start));
+    return found.length?found:undefined;
   }
 
   function select(point?:{x:number;y:number}) {
@@ -503,10 +510,10 @@ export function PdfReader<M extends Mark>({id,marks,focused,searchJump,selection
     if (!selected || (point && !native && nativeBoxes.current.has(selected.start))) return;
     const start = indexed.offset+selected.start;
     const end = indexed.offset+selected.end;
-    const existing = marks.find(mark=>mark.start<=start && mark.end>=end);
+    const existing = marks.find(mark=>mark.start===start && mark.end===end);
     ignoreMarkClick.current=true;
     window.getSelection()?.removeAllRanges();
-    if (existing && point) onMark(existing);
+    if (existing) onMark(existing);
     else onSelect({document_id:id,start,end,surface:selected.surface},Boolean(point));
   }
   function turn(number:number) {
@@ -658,8 +665,8 @@ export function PdfReader<M extends Mark>({id,marks,focused,searchJump,selection
         onDoubleClick={event=>select({x:event.clientX,y:event.clientY})}/>
       <div className="pdf-highlights" aria-hidden="true">
         {highlights.map(({id,hit,selected,left,top,width,height},i)=><span key={i}
-          className={selected ? 'selected-word' : hit ? 'current' : id===focused ? 'saved-word current' : 'saved-word'}
-          data-current-highlight={id===(active?.page===page ? 'search' : focused) ? '' : undefined}
+          className={selected ? 'selected-word' : hit ? 'current' : annotationGroups.current.get(id)?.some(mark=>mark.id===focused) ? 'saved-word current' : 'saved-word' + ((annotationGroups.current.get(id)?.length ?? 0)>1?' overlapping':'')}
+          data-current-highlight={(active?.page===page ? id==='search' : annotationGroups.current.get(id)?.some(mark=>mark.id===focused)) ? '' : undefined}
           style={{left,top,width,height}}/>)}
       </div>
     </div>

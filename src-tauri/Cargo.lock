@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-reader"
-version = "0.20.29"
+version = "0.20.30"
 dependencies = [
  "base64 0.22.1",
  "cc",

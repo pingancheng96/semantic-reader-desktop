@@ -1,14 +1,16 @@
+import type {SensePosFields} from './sense-pos.js';
+import type {OriginsFields} from './origins-data.js';
 import {React,ReactDOM,call} from './runtime.js';
 import {currentLanguage} from './languages.js';
 import type {ReactNode} from 'react';
 const {useState,useEffect,useRef}=React;
-export type LinkedSense={id:string;group_id:string;lemma:string;meaning:string};
+export type LinkedSense=OriginsFields & SensePosFields & {id:string;group_id:string;lemma:string;meaning:string};
 type Config={endpoint:string;model:string};
 type Kind='synonym'|'antonym'|'family'|'root'|'spelling'|'sound';
 const kinds:{id:Kind;name:string}[]=[{id:'synonym',name:'近义词'},{id:'antonym',name:'反义词'},{id:'family',name:'词族'},{id:'root',name:'同根词'},{id:'spelling',name:'拼写相似'},{id:'sound',name:'读音相似'}];
-type Relation={target_id:string;kind:Kind;lemma:string;meaning:string;note:string;score?:number};
+type Relation={target_id:string;kind:Kind;lemma:string;meaning:string;note:string;entry_part_of_speech?:string|null;score?:number};
 type Wordlist={id:string;name:string;description:string;count:number};
-type Links={id:string;document_id:string;title:string;context:string;context_meaning?:string|null};
+type Links={id:string;document_id:string;title:string;surface?:string;context:string;context_meaning?:string|null;learning?:string|null};
 type Data={sense:LinkedSense;relations:Relation[];lists:Wordlist[];memberships:{wordlist_id:string}[];links:Links[]};
 type Shared={ai?:Config;revision:number;onChanged:()=>void;openSense:(id:string)=>void;busy?:boolean;viewGraph?:(id:string)=>void;preferredContextId?:string;readingSelection?:{document_id:string;start:number;end:number;surface:string}};
 
@@ -74,11 +76,12 @@ function ConnectionsEditor({sense,ai,revision,onChanged,openSense,busy:externalB
   const [scanning,setScanning]=useState(false);const [scanned,setScanned]=useState(0);const [tokens,setTokens]=useState(0);const [unknown,setUnknown]=useState(false);const [message,setMessage]=useState('');
   const [pending,setPending]=useState<{cursor:string;follow:boolean}[]>([]);
   const [previewMode,setPreviewMode]=useState<'generated'|'scan'|'local'>('generated');
-  const [generated,setGenerated]=useState<{cached:boolean;generated_count:number;matched_words:number;unmatched:string[]}|null>(null);
+  const [sourcePos,setSourcePos]=useState<string|null|undefined>(undefined);
+  const [generated,setGenerated]=useState<{cached:boolean;generated_count:number;matched_words:number;pos_filtered?:number;unmatched:string[]}|null>(null);
 
   const [comparisonIds,setComparisonIds]=useState<string[]>([]);const stopped=useRef(false);const generation=useRef(0);const writing=useRef(false);
   useEffect(()=>{let active=true;void call<Data>('sense_connections',{id:sense.id}).then(value=>{if(active)setData(value);},error=>{if(active)setError(String(error));});return ()=>{active=false;};},[sense.id,revision]);
-  useEffect(()=>{stopped.current=true;generation.current++;setScanning(false);setPending([]);setGenerated(null);setChoices(null);setSelected([]);setComparing(null);setAnalysis(null);},[sense.id,sense.meaning,preferredContextId,readingSelection?.document_id,readingSelection?.start,readingSelection?.end]);
+  useEffect(()=>{stopped.current=true;generation.current++;if(!writing.current)setBusy(false);setScanning(false);setPending([]);setGenerated(null);setSourcePos(undefined);setChoices(null);setSelected([]);setComparing(null);setAnalysis(null);},[sense.id,sense.meaning,preferredContextId,readingSelection?.document_id,readingSelection?.start,readingSelection?.end]);
   useEffect(()=>()=>{stopped.current=true;generation.current++;},[]);
   const disabled=Boolean(externalBusy || busy || scanning);
   const allSynonyms=[...(data?.relations.filter(row=>row.kind==='synonym') ?? []),...(kind==='synonym' ? choices ?? [] : [])].filter((row,index,rows)=>rows.findIndex(item=>item.target_id===row.target_id)===index);
@@ -106,31 +109,32 @@ function ConnectionsEditor({sense,ai,revision,onChanged,openSense,busy:externalB
         if(typeof result.usage?.total_tokens==='number')total+=result.usage.total_tokens;else reported=false;
         setAnalysis({text:`已分析 ${Math.min(at+6,ids.length)} / ${ids.length} 个近义词\n\n`+text,tokens:reported?total:undefined});
       }
-    }catch(error){if(request===generation.current)setError(String(error));}finally{setBusy(false);}
+    }catch(error){if(request===generation.current)setError(String(error));}finally{if(request===generation.current)setBusy(false);}
   }
   async function generate(refresh=false){
     if(!ai)return;
-    setBusy(true);setError('');setPreviewMode('generated');setChoices([]);setSelected([]);setPending([]);setGenerated(null);setTokens(0);setUnknown(false);setMessage('正在生成候选并匹配本地词库…');
-    const request=generation.current;
+    setBusy(true);setError('');setPreviewMode('generated');setChoices([]);setSelected([]);setPending([]);setGenerated(null);setSourcePos(undefined);setTokens(0);setUnknown(false);setMessage('正在生成候选并匹配本地词库…');
+    const request=++generation.current;
     try{
-      const result=await call<{choices:Relation[];cached:boolean;generated_count:number;matched_words:number;unmatched:string[];usage?:{total_tokens?:number}|null}>('relation_generate',{...ai,id:sense.id,kind,refresh});
+      const result=await call<{choices:Relation[];cached:boolean;generated_count:number;matched_words:number;pos_filtered?:number;source_entry_part_of_speech?:string|null;unmatched:string[];usage?:{total_tokens?:number}|null}>('relation_generate',{...ai,id:sense.id,kind,refresh});
       if(generation.current!==request)return;
-      setChoices(result.choices);setGenerated(result);
+      if(result.choices.some(row=>row.kind!==kind))throw new Error('返回的关联类型与当前请求不一致，请重试。');
+      setChoices(result.choices);setGenerated(result);setSourcePos(result.source_entry_part_of_speech ?? null);
       if(result.cached){setTokens(0);setMessage('已使用缓存候选重新匹配当前词库，本次未调用 AI。');}
       else{if(typeof result.usage?.total_tokens==='number')setTokens(result.usage.total_tokens);else setUnknown(true);setMessage('AI 候选已生成并缓存；以下为匹配到的已有义项，请勾选后加入。');}
     }catch(error){if(generation.current===request){setError(String(error));setMessage('推荐未完成，可重新请求。');}}
-    finally{setBusy(false);}
+    finally{if(generation.current===request)setBusy(false);}
   }
   async function recommend(resume=false) {
     setGenerated(null);setPreviewMode(kind==='spelling' || kind==='sound'?'local':'scan');
     setError('');setMessage('');
-    if(!resume){setChoices([]);setSelected([]);setScanned(0);setTokens(0);setUnknown(false);setPending([]);}
+    if(!resume){setSourcePos(undefined);setChoices([]);setSelected([]);setScanned(0);setTokens(0);setUnknown(false);setPending([]);}
     if(kind==='spelling' || kind==='sound') {
-      setBusy(true);try {const result=await call<{choices:Relation[];hint:string}>('relation_similar',{id:sense.id,kind});setChoices(result.choices);setMessage(result.hint);}catch(error){setError(String(error));}finally{setBusy(false);}return;
+      setBusy(true);const request=++generation.current;try {const result=await call<{choices:Relation[];hint:string}>('relation_similar',{id:sense.id,kind});if(request!==generation.current)return;setChoices(result.choices);setMessage(result.hint);}catch(error){if(request===generation.current)setError(String(error));}finally{if(request===generation.current)setBusy(false);}return;
     }
     if(!ai)return;setScanning(true);stopped.current=false;const request=++generation.current;
     const queue=resume?[...pending]:[{cursor:'',follow:true}];const failed:{cursor:string;follow:boolean}[]=[];
-    type Batch={choices:Relation[];next:string|null;scanned:number;retryable_error?:string;usage?:{total_tokens?:number}|null};
+    type Batch={source_entry_part_of_speech?:string|null;choices:Relation[];next:string|null;scanned:number;retryable_error?:string;usage?:{total_tokens?:number}|null};
     const usage=(result:Batch)=>{if(typeof result.usage?.total_tokens==='number')setTokens(count=>count+result.usage!.total_tokens!);else setUnknown(true);};
     try {
       while(queue.length && !stopped.current){
@@ -149,11 +153,12 @@ function ConnectionsEditor({sense,ai,revision,onChanged,openSense,busy:externalB
         if(result.retryable_error){failed.push({cursor:item.cursor,follow:false});}
         else{
           setChoices(previous=>[...(previous ?? []),...result.choices].filter((row,index,rows)=>rows.findIndex(item=>item.target_id===row.target_id)===index));
-          setScanned(count=>count+result.scanned);
+          setScanned(count=>count+result.scanned);setSourcePos(result.source_entry_part_of_speech ?? null);
         }
         if(item.follow && result.next)queue.unshift({cursor:result.next,follow:true});
         setMessage(failed.length?`已记录 ${failed.length} 个异常批次，继续扫描后续候选…`:'正在检查后续候选…');
       }
+      if(generation.current!==request)return;
       const remaining=[...failed,...queue];setPending(remaining);
       setMessage(remaining.length?`扫描尚未完成：${remaining.length} 个批次或后续范围待处理。已生成建议保留，可点击继续扫描。`:'已检查当前语言的全部候选，以下建议尚未保存。');
     }catch(error){if(generation.current===request){setPending([...failed,...queue]);setMessage('扫描尚未完成，已保留结果和进度，可点击继续扫描。');setError(String(error));}}
@@ -161,7 +166,8 @@ function ConnectionsEditor({sense,ai,revision,onChanged,openSense,busy:externalB
   }
   return <div className="connections-editor">
     <div role="group" aria-label="关联类型" className="connection-tabs">{kinds.map(item=><button type="button" key={item.id} disabled={disabled} aria-pressed={kind===item.id} onClick={()=>{
-      setKind(item.id);setCopying(false);setGenerated(null);setPending([]);setComparing(null);setAnalysis(null);setChoices(null);setSelected([]);setMessage('');setAdding(false);
+      stopped.current=true;generation.current++;setBusy(false);setScanning(false);
+      setKind(item.id);setError('');setTokens(0);setUnknown(false);setCopying(false);setGenerated(null);setPending([]);setComparing(null);setAnalysis(null);setChoices(null);setSelected([]);setMessage('');setAdding(false);
     }}>{item.name} {data?.relations.filter(row=>row.kind===item.id).length || ''}</button>)}</div>
     {kind==='root' && <p className="muted">共享同一词根的词；拼写或意思相似不一定同根。</p>}
     {kind==='family' && <p className="muted">同一词的变化形式及相关派生词，例如 go / went / gone。</p>}
@@ -230,12 +236,13 @@ function ConnectionsEditor({sense,ai,revision,onChanged,openSense,busy:externalB
     {adding && <div className="connection-add"><small>点击义项即可添加关联。</small><SenseSearch exclude={sense.id} choose={row=>void mutate(async()=>{
         await call('relation_save',{id:sense.id,rows:[{target_id:row.id,kind}]});setAdding(false);
       })} disabled={disabled}/></div>}
-    {choices!==null && <div className="relation-preview">{previewMode==='generated' ? <p>{generated ? `生成 ${generated.generated_count} 个候选词 · 本地匹配 ${generated.matched_words} 个词 · 可加入 ${choices.length} 个义项`:busy?'正在生成候选…':'候选生成未完成'} · 本次已报告 {tokens.toLocaleString()} token{unknown?'（用量未报告）':''}</p> : previewMode==='scan' ? <p>{scanning?'正在检查': '已检查'} {scanned} 个候选词 · 已报告 {tokens.toLocaleString()} token{unknown?'（部分用量未报告）':''}</p> : <p>本地推荐 {choices.length} 项，不消耗 AI token。</p>}
+    {choices!==null && <div className="relation-preview">{previewMode==='generated' ? <p>{generated ? `生成 ${generated.generated_count} 个候选词 · 本地匹配 ${generated.matched_words} 个词 · 可加入 ${choices.length} 个义项${generated.pos_filtered ? ` · 排除 ${generated.pos_filtered} 个词性不符义项` : ''}`:busy?'正在生成候选…':'候选生成未完成'} · 本次已报告 {tokens.toLocaleString()} token{unknown?'（用量未报告）':''}</p> : previewMode==='scan' ? <p>{scanning?'正在检查': '已检查'} {scanned} 个候选词 · 已报告 {tokens.toLocaleString()} token{unknown?'（部分用量未报告）':''}</p> : <p>本地推荐 {choices.length} 项，不消耗 AI token。</p>}
       {previewMode==='generated' && generated && <><button type="button" disabled={disabled || !ai} onClick={()=>void generate(true)}>重新生成候选</button>
-        {generated.unmatched.length>0 && <details><summary>未匹配到已收录词项 · {generated.unmatched.length} 个候选</summary><p>{generated.unmatched.join('、')}</p></details>}</>}
+        {generated.unmatched.length>0 && <details><summary>未匹配到合适的已收录义项 · {generated.unmatched.length} 个候选</summary><p>{generated.unmatched.join('、')}</p></details>}</>}
+      {sourcePos===null && previewMode!=='local' && <p className="muted">源词条尚未确认词条词性；候选会保留供核对，不能仅凭语境词性排除。</p>}
       {message && <p role="status">{message}</p>}{!choices.length && !scanning && !busy && !pending.length && <p>本次没有可加入的匹配义项（已排除自身和已有项），可以手动添加或补充查找。</p>}
       {choices.map(row=><label className="relation-choice" key={row.target_id}><input type="checkbox" checked={selected.includes(row.target_id)} disabled={disabled} onChange={event=>setSelected(previous=>event.target.checked?[...previous,row.target_id]:previous.filter(id=>id!==row.target_id))}/>
-        <span><b>{row.lemma}</b> · {row.meaning}<small>{row.note}</small></span></label>)}
+        <span><b>{row.lemma}</b> · {row.meaning}{previewMode!=='local' && <small>候选词性 · {row.entry_part_of_speech || '待确认'}</small>}<small>{row.note}</small></span></label>)}
       {choices.length>0 && <button type="button" className="primary" disabled={disabled || !selected.length} onClick={()=>void mutate(async()=>{
         await call('relation_save',{id:sense.id,rows:choices.filter(row=>selected.includes(row.target_id))});setChoices(null);setSelected([]);
       })}>加入 {selected.length} 条关联</button>}
@@ -250,13 +257,13 @@ function ConnectionsEditor({sense,ai,revision,onChanged,openSense,busy:externalB
   </div>;
 }
 
-export function ConnectionsDialog({id,close,openDocument,renderGloss,...shared}:Shared & {id:string;close:()=>void;openDocument:(document:string,mark:string)=>void;renderGloss:(sense:LinkedSense)=>ReactNode}) {
+export function ConnectionsDialog({id,close,openDocument,renderGloss,renderLearning,...shared}:Shared & {id:string;close:()=>void;openDocument:(document:string,mark:string)=>void;renderGloss:(sense:LinkedSense)=>ReactNode;renderLearning?:(sense:LinkedSense,links:Links[])=>ReactNode}) {
   const dialog=useRef<HTMLDialogElement>(null);const [data,setData]=useState<Data|null>(null);const [error,setError]=useState('');
   useEffect(()=>{dialog.current?.showModal();},[]);
   useEffect(()=>{let active=true;setData(previous=>previous?.sense.id===id ? previous : null);setError('');void call<Data>('sense_connections',{id}).then(value=>{if(active)setData(value);},error=>{if(active)setError(String(error));});return ()=>{active=false;};},[id,shared.revision]);
   return ReactDOM.createPortal(<dialog className="sense-connections-dialog" ref={dialog} onCancel={event=>{event.preventDefault();close();}}>
     <div className="connection-dialog-heading"><h2>{data?.sense.lemma || '词项详情'}</h2><button type="button" aria-label="关闭词项详情" onClick={close}>×</button></div>
-    {data && <><p>{data.sense.meaning}</p>{renderGloss(data.sense)}<ConnectionsPanel key={id} {...shared} sense={data.sense} defaultOpen/>
+    {data && <><p>{data.sense.meaning}</p>{renderGloss(data.sense)}{renderLearning?.(data.sense,data.links)}<ConnectionsPanel key={id} {...shared} sense={data.sense} defaultOpen/>
       {data.links.length>0 && <details><summary>原文链接 · {data.links.length}</summary>{data.links.map(link=><div className="connection-context" key={link.id}>
         <button type="button" className="quiet" onClick={()=>{close();openDocument(link.document_id,link.id);}}>{link.title} ↗</button><p>{link.context}</p>{link.context_meaning && <small>{link.context_meaning}</small>}
       </div>)}</details>}</>}{error && <p role="alert">{error}</p>}

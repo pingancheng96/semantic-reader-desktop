@@ -1,3 +1,4 @@
+import {exactSounds,pronunciationRole,soundsForRole,estimatePronunciation,type Sound,type Estimate,type Accent} from './pronunciation-data.js';
 import {currentLanguage,languageKey} from './languages.js';
 import {playPiper} from './piper-client.js';
 import {waitForVoice} from './speech-voices.js';
@@ -10,9 +11,6 @@ function displayIpa(value?:string|null) {
   return text ? `/${text}/` : '—';
 }
 
-type Estimate = {ipa_uk:string|null;ipa_us:string|null};
-type Accent = 'UK'|'US';
-type Sound = {word:string;pos:string;region:Accent;ipa:string;audio:string|null};
 type Library = {id:string;name:string;files:string[];size:number};
 type Preview = Omit<Library,'id'> & {folder:string};
 const positions:Record<string,string> = {noun:'名词',verb:'动词',adjective:'形容词',adverb:'副词',
@@ -137,7 +135,7 @@ function EnglishPronunciationPanel({id,word,pos,context,ai}: {
     setSounds(null);setError('');setLoading(null);
     if (!id) setSounds([]);
     else void call<Sound[]>('pronunciation_lookup',{id,word}).then(
-      value=>{if(current)setSounds(value.filter(sound=>sound.word===word.trim().toLowerCase()));},
+      value=>{if(current)setSounds(exactSounds(value,word));},
       reason=>{if(current){setSounds([]);setError(String(reason));}}
     );
     return ()=>{
@@ -148,9 +146,9 @@ function EnglishPronunciationPanel({id,word,pos,context,ai}: {
   },[id,word]);
   useEffect(()=>setChoice(''),[id,word]);
   const allPositions = [...new Set((sounds ?? []).map(sound=>sound.pos).filter(Boolean))];
-  const hinted = allPositions.find(label=>label===pos || positions[label]===pos);
+  const hinted = pronunciationRole(sounds??[],pos);
   const selected = allPositions.includes(choice) ? choice : hinted || allPositions[0] || '';
-  const matching = sounds?.filter(sound=>sound.pos===selected || !sound.pos) ?? [];
+  const matching = soundsForRole(sounds??[],selected);
   const uk = matching.find(sound=>sound.region==='UK');
   const us = matching.find(sound=>sound.region==='US');
   const endpoint = ai?.endpoint;
@@ -165,7 +163,7 @@ function EnglishPronunciationPanel({id,word,pos,context,ai}: {
     if (!sounds || !needsEstimate) return;
     let active = true;
     const timer = window.setTimeout(()=>{
-      void call<Estimate>('pronunciation_estimate',{endpoint,model,word,context,pos:role}).then(
+      void estimatePronunciation({id,word,context,pos:role,ai:{endpoint:endpoint!,model:model!}},call).then(
         value=>{if (active) setSuggestion({word,context,role,value});},
         error=>{if (active) setSuggestion({word,context,role,value:null,error:String(error)});}
       );
@@ -230,6 +228,7 @@ function EnglishPronunciationPanel({id,word,pos,context,ai}: {
     {row('UK',uk,estimate?.ipa_uk)}{row('US',us,estimate?.ipa_us)}
     {!sounds && <small>正在查询发音词典…</small>}
     {ukFailed && usFailed && <small role="status">AI 音标未加载 {retryIpa()}</small>}
+    {(ukFailed || usFailed) && suggestion?.error && <small role="status">{suggestion.error}</small>}
     {error && <p role="status">{error}</p>}
   </div>;
 }
@@ -253,7 +252,7 @@ function LanguagePronunciation({word,pos,context,ai}:{word:string;pos?:string|nu
     let active=true;
     if (ai) void call<{ipa:string|null}>('pronunciation_estimate',{...ai,word,context,pos}).then(value=>{
       if(active){setIpa(value.ipa);setWaiting(false);if(!value.ipa)setIpaError('AI 音标未加载');}
-    },()=>{if(active){setIpaError('AI 音标未加载');setWaiting(false);}});
+    },error=>{if(active){setIpaError('AI 音标未加载 · '+String(error));setWaiting(false);}});
     return ()=>{active=false;controller.current?.abort();source.current?.stop();source.current=null;window.speechSynthesis?.cancel();};
   },[word,pos,context,ai?.endpoint,ai?.model,revision]);
   async function play() {

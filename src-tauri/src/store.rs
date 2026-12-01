@@ -82,7 +82,10 @@ fn init_schema(db: &Db, seed: bool) -> Result<()> {
         document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
         data TEXT NOT NULL
     );")?;
-    crate::connections::init(db)
+    crate::connections::init(db)?;
+    crate::sense_origins::init(db)?;
+    crate::review::init(db)?;
+    crate::sense_pos::init(db)
 }
 
 fn migrate_context_meaning(db: &Db) -> Result<()> {
@@ -282,11 +285,11 @@ fn ids(p: &V, key: &str) -> Result<Vec<V>> {
     list.iter().map(|v| id(&json!({"id":v}), "id")).collect()
 }
 
-const MARKS: &str = "SELECT o.*, d.title, e.lemma, s.meaning, s.group_id, g.name AS group_name
+const MARKS: &str = "SELECT o.*, d.title, e.lemma, s.meaning, s.group_id, g.name AS group_name, coalesce(origin.etymology,'') AS sense_etymology,coalesce(origin.mnemonic,'') AS sense_mnemonic,pos.part_of_speech AS entry_part_of_speech,pos.manual AS pos_manual
     FROM occurrences o JOIN documents d ON d.id=o.document_id
     JOIN senses s ON s.id=o.sense_id JOIN expressions e ON e.id=s.expression_id
-    JOIN semantic_groups g ON g.id=s.group_id";
-const SENSES: &str = "SELECT s.*, e.lemma FROM senses s JOIN expressions e ON e.id=s.expression_id";
+    JOIN semantic_groups g ON g.id=s.group_id LEFT JOIN sense_origins origin ON origin.sense_id=s.id LEFT JOIN sense_pos_values pos ON pos.sense_id=s.id";
+const SENSES: &str = "SELECT s.*, e.lemma,coalesce(origin.etymology,'') AS sense_etymology,coalesce(origin.mnemonic,'') AS sense_mnemonic,pos.part_of_speech AS entry_part_of_speech,pos.manual AS pos_manual FROM senses s JOIN expressions e ON e.id=s.expression_id LEFT JOIN sense_origins origin ON origin.sense_id=s.id LEFT JOIN sense_pos_values pos ON pos.sense_id=s.id";
 
 fn reindex(db: &Db, group: &V) -> Result<()> {
     db.query(
@@ -609,7 +612,7 @@ fn edit_document(db: &Db, p: &V) -> Result<V> {
     } else {
         V::Null
     };
-    let marks = db.query("SELECT id,surface FROM occurrences WHERE document_id=?1 ORDER BY start,end", args)?;
+    let marks = db.query("SELECT id,surface FROM occurrences WHERE document_id=?1 ORDER BY start,end,id", args)?;
     let positions = p["positions"].as_array().ok_or("标注位置无效")?;
     if positions.len() != marks.len() {
         return Err("文章标注已更新，请重新打开后编辑".into());
@@ -617,7 +620,7 @@ fn edit_document(db: &Db, p: &V) -> Result<V> {
 
     // Vacate the old ranges before moving marks to avoid collisions with their unique index.
     db.query("UPDATE occurrences SET start=start+?2,end=end+?2 WHERE document_id=?1", &[key.clone(), json!(limit + 1)])?;
-    let mut previous_end = 0;
+    let mut previous_start = 0;
     let mut previous_byte = 0;
     let mut removed = 0;
     for (mark, position) in marks.iter().zip(positions) {
@@ -634,14 +637,15 @@ fn edit_document(db: &Db, p: &V) -> Result<V> {
         let start = position["start"].as_u64().filter(|n| *n <= limit as u64)
             .ok_or("标注位置无效")? as usize;
         let end = start + surface.encode_utf16().count();
-        let gap = start.checked_sub(previous_end).ok_or("标注顺序无效")?;
+        let gap = start.checked_sub(previous_start).ok_or("标注顺序无效")?;
         let a = previous_byte + byte_offset(&content[previous_byte..], gap).ok_or("标注起点无效")?;
         if !content[a..].starts_with(surface) {
             return Err("标注与编辑后的正文不一致".into());
         }
         let b = a + surface.len();
-        previous_end = end;
-        previous_byte = b;
+        previous_start = start;
+        previous_byte = a;
+        if nested_occurrence(db,&key,&json!(start),&json!(end))?.is_some() {return Err("标注位置重复".into());}
         db.write("UPDATE occurrences SET start=?1,end=?2,context=?3 WHERE id=?4",
             &[json!(start), json!(end), json!(passage_context(content, a, b)), mark_id.clone()])?;
     }
@@ -962,38 +966,52 @@ fn danish_inflection_keys(word: &str) -> Vec<String> {
     keys
 }
 
+fn direct_english_form(form:&str,base:&str)->bool {
+    if !inflection_keys(form).iter().any(|key|key==base){return false;}
+    if form==base{return true;}
+    let (word,tail)=form.split_once(' ').unwrap_or((form,""));
+    let (root,base_tail)=base.split_once(' ').unwrap_or((base,""));
+    if tail!=base_tail{return false;}
+    // A short CVC base doubles its final consonant: mat -> matting, not mating.
+    for suffix in ["ing","ed"] {
+        if word.strip_suffix(suffix)!=Some(root){continue;}
+        let bytes=root.as_bytes();if bytes.len()<3 || !bytes.iter().all(u8::is_ascii_lowercase){continue;}
+        let end=&bytes[bytes.len()-3..];
+        let vowel=|c:u8|b"aeiou".contains(&c);
+        let groups=bytes.iter().enumerate().filter(|(i,c)|vowel(**c) && (*i==0 || !vowel(bytes[*i-1]))).count();
+        if groups==1 && !vowel(end[0]) && vowel(end[1]) && !vowel(end[2]) && !b"wxy".contains(&end[2]) {return false;}
+    }
+    true
+}
+
 pub(crate) fn matching_inflections(db: &Db, word: &str) -> Result<Vec<V>> {
     let language = crate::languages::current(db)?;
     let forms = |word:&str| match language.as_str() {
         "en"=>inflection_keys(word), "da"=>danish_inflection_keys(word), _=>vec![normalize(word)],
     };
     let keys = forms(word);
-    let mut matches:Vec<V> = db
+    let matches:Vec<V> = db
         .query("SELECT normalized FROM expressions", &[])?
         .into_iter()
         .filter_map(|row| {
             let normalized = row["normalized"].as_str()?;
-            let matches=if language=="da" {
+            let matches=if language=="en" {
+                let source=normalize(word);direct_english_form(&source,normalized) || direct_english_form(normalized,&source)
+            } else if language=="da" {
                 // Require a direct form-to-headword relation, rather than two unrelated shared stems.
                 keys.iter().any(|key|key==normalized) || forms(normalized).contains(&normalize(word))
             } else {forms(normalized).iter().any(|key|keys.contains(key))};
             matches.then(|| row["normalized"].clone())
         })
         .collect();
-    // Confirmed annotations are the persistent surface-to-expression dictionary for every language.
-    // Derive it from occurrences so edits, deletion, merge, backup and restore stay consistent.
-    let surface=normalize(word);
-    for row in db.query("SELECT DISTINCT o.surface,e.normalized FROM occurrences o JOIN senses s ON s.id=o.sense_id JOIN expressions e ON e.id=s.expression_id", &[])? {
-        if normalize(row["surface"].as_str().unwrap_or_default())==surface && !matches.contains(&row["normalized"]) {
-            matches.push(row["normalized"].clone());
-        }
-    }
+    // Passage-specific spelling corrections and chosen derivations are NOT
+    // universal inflections. Reuse them only through context-aware candidates.
     Ok(matches)
 }
 
 pub fn candidates(db: &Db, p: &V) -> Result<V> {
     let (doc, start, end, surface, context) = selection(db, p)?;
-    let forced=if p["force_lemma"]==true {normalize(field(p,"user_lemma",240,true)?)} else {String::new()};
+    let forced=if p["force_lemma"]==true || !field(p,"user_lemma",240,false)?.is_empty() {normalize(field(p,"user_lemma",240,true)?)} else {String::new()};
     let saved_sense = db.query(
         "SELECT e.lemma,s.meaning FROM occurrences o JOIN senses s ON s.id=o.sense_id
          JOIN expressions e ON e.id=s.expression_id WHERE o.document_id=?1 AND o.start=?2 AND o.end=?3",
@@ -1008,15 +1026,13 @@ pub fn candidates(db: &Db, p: &V) -> Result<V> {
     }
     let exact = db.query(
         &format!(
-            "{SENSES} WHERE (e.normalized IN (SELECT value FROM json_each(?1)) OR e.id IN (
-            SELECT prior.expression_id FROM occurrences o JOIN senses prior ON prior.id=o.sense_id
-            WHERE o.surface=?2 COLLATE NOCASE
-        )) AND (?4='' OR e.normalized=?4) ORDER BY (e.normalized=?3) DESC,s.meaning,s.id LIMIT 30"
+            "{SENSES} WHERE e.normalized IN (SELECT value FROM json_each(?1))
+        AND (?2='' OR e.normalized=?2) ORDER BY (e.normalized=?3) DESC,s.meaning,s.id LIMIT 30"
         ),
-        &[json!(V::Array(forms).to_string()), json!(surface), json!(normalize(&surface)),json!(forced)],
+        &[json!(V::Array(forms).to_string()),json!(forced),json!(normalize(&surface))],
     )?;
-    let reused = db.query("SELECT DISTINCT s.id, s.group_id, s.meaning, e.lemma
-        FROM occurrences o JOIN senses s ON s.id=o.sense_id JOIN expressions e ON e.id=s.expression_id
+    let reused = db.query("SELECT DISTINCT s.id, s.group_id, s.meaning, e.lemma,coalesce(origin.etymology,'') AS sense_etymology,coalesce(origin.mnemonic,'') AS sense_mnemonic,pos.part_of_speech AS entry_part_of_speech,pos.manual AS pos_manual
+        FROM occurrences o JOIN senses s ON s.id=o.sense_id JOIN expressions e ON e.id=s.expression_id LEFT JOIN sense_origins origin ON origin.sense_id=s.id LEFT JOIN sense_pos_values pos ON pos.sense_id=s.id
         WHERE o.surface=?1 AND o.context=?2 AND (?3='' OR e.normalized=?3) ORDER BY s.id LIMIT 5", &[json!(surface),json!(context),json!(forced)])?;
     let mut notes = Vec::new();
     for sense in reused.iter().chain(exact.iter()) {
@@ -1076,16 +1092,23 @@ fn upsert_sense(db: &Db, expression: &V, group_id: &V, meaning: &V) -> Result<V>
         .clone())
 }
 
+// Nested selections are independent annotations; crossing ranges remain ambiguous.
+fn nested_occurrence(db:&Db,doc:&V,start:&V,end:&V)->Result<Option<V>> {
+    for row in db.query("SELECT id,start,end FROM occurrences WHERE document_id=?1 AND start<?3 AND end>?2", &[doc.clone(),start.clone(),end.clone()])? {
+        let a=start.as_u64().ok_or("标注位置无效")?;
+        let b=end.as_u64().ok_or("标注位置无效")?;
+        let c=row["start"].as_u64().ok_or("标注位置无效")?;
+        let d=row["end"].as_u64().ok_or("标注位置无效")?;
+        if a==c && b==d {return Ok(Some(row["id"].clone()));}
+        if !((a<=c && b>=d)||(c<=a && d>=b)) {return Err("选区与已有标注交叉重叠，请选择完整的单词或短语".into());}
+    }
+    Ok(None)
+}
+
 fn annotate(db: &Db, p: &V) -> Result<V> {
     let (doc, start, end, surface, context) = selection(db, p)?;
-    let conflict = db.query(
-        "SELECT id FROM occurrences WHERE document_id=?1 AND start<?3 AND end>?2 LIMIT 1",
-        &[doc.clone(), start.clone(), end.clone()],
-    )?;
-    if !conflict.is_empty() {
-        return Err("选区与已有标注重叠，请在语义库中重新分类".into());
-    }
-    let forced=if p["force_lemma"]==true {Some(field(p,"user_lemma",240,true)?)} else {None};
+    if let Some(existing)=nested_occurrence(db,&doc,&start,&end)? { return Ok(existing); }
+    let forced=if p["force_lemma"]==true || !field(p,"user_lemma",240,false)?.is_empty() {Some(field(p,"user_lemma",240,true)?)} else {None};
     let sense = if !p["sense_id"].is_null() {
         let key=id(p,"sense_id")?;
         if let Some(lemma)=forced {
@@ -1154,13 +1177,14 @@ fn annotate(db: &Db, p: &V) -> Result<V> {
     };
     let key = uuid();
     let learning = learning_value(&p["learning"])?;
+    crate::sense_origins::observe(db,&sense,&p["learning"])?;
     let context_meaning = field(p, "context_meaning", 1200, false)?;
     db.write(
         "INSERT INTO occurrences(id,document_id,sense_id,start,end,surface,context,learning,context_meaning) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         &[
             key.clone(),
             doc,
-            sense,
+            sense.clone(),
             start,
             end,
             json!(surface),
@@ -1169,6 +1193,7 @@ fn annotate(db: &Db, p: &V) -> Result<V> {
             json!((!context_meaning.is_empty()).then_some(context_meaning)),
         ],
     )?;
+    crate::review::sync_auto(db,Some(&sense))?;
     Ok(key)
 }
 
@@ -1273,10 +1298,51 @@ fn apply_glosses(db: &Db, p: &V) -> Result<V> {
     Ok(json!({"applied":applied,"conflicts":conflicts}))
 }
 
+pub fn sense_merge_input(db:&Db,p:&V)->Result<V>{
+    let source=id(p,"id")?;
+    let rows=db.query("SELECT s.id,e.lemma,s.meaning,s.group_id,p.part_of_speech AS entry_part_of_speech,(SELECT count(*) FROM occurrences WHERE sense_id=s.id) AS links FROM senses s JOIN expressions e ON e.id=s.expression_id LEFT JOIN sense_pos_values p ON p.sense_id=s.id WHERE s.expression_id=(SELECT expression_id FROM senses WHERE id=?1) ORDER BY s.id",&[source.clone()])?;
+    let mut source=rows.iter().find(|row|row["id"]==source).cloned().ok_or("义项不存在")?;
+    source["entry_part_of_speech"]=crate::ai::sense_entry_pos(&source);
+    let entries:Vec<_>=rows.iter().filter(|row|row["id"]!=source["id"]).map(|row|{let mut row=row.clone();row["entry_part_of_speech"]=crate::ai::sense_entry_pos(&row);row}).collect();
+    let candidates:Vec<_>=rows.into_iter().filter(|row|row["id"]!=source["id"]).filter_map(|mut row|{
+        row["entry_part_of_speech"]=crate::ai::sense_entry_pos(&row);
+        if source["entry_part_of_speech"].is_null()||row["entry_part_of_speech"]!=source["entry_part_of_speech"]{None}else{Some(row)}
+    }).collect();
+    Ok(json!({"source":source,"candidates":candidates,"entries":entries}))
+}
+
+pub fn selected_merge_input(db:&Db,p:&V)->Result<V>{
+    let input=sense_merge_input(db,p)?;
+    let selected=p["selected_ids"].as_array().ok_or("请勾选要合并的义项")?;
+    if selected.is_empty()||selected.len()>50{return Err("请选择 1 至 50 个同词、同词性的义项".into());}
+    let mut seen=std::collections::HashSet::new();let mut rows=Vec::new();
+    for id in selected {
+        let key=id.as_str().ok_or("义项编号无效")?;
+        if !seen.insert(key){return Err("义项重复".into());}
+        let row=input["candidates"].as_array().unwrap().iter().find(|row|row["id"]==*id).ok_or("只能合并同词、同词性的义项；请先设置或核对词性")?;
+        rows.push(row.clone());
+    }
+    Ok(json!({"source":input["source"],"candidates":rows}))
+}
+fn merge_selected_senses(db:&Db,p:&V)->Result<V>{
+    let input=selected_merge_input(db,p)?;
+    if input["source"]!=p["source_snapshot"]||input["candidates"]!=p["target_snapshots"]{return Err("义项已变化，请重新打开合并窗口后核对".into());}
+    let meaning=field(p,"meaning",1200,true)?;
+    for row in input["candidates"].as_array().unwrap(){
+        merge_senses(db,&json!({"source":row["id"],"target":input["source"]["id"],"meaning":meaning}))?;
+    }
+    Ok(input["source"]["group_id"].clone())
+}
+
 fn merge_senses(db: &Db, p: &V) -> Result<V> {
     let source = id(p, "source")?;
     let target = id(p, "target")?;
     let meaning = field(p, "meaning", 1200, true)?;
+    if !p["source_snapshot"].is_null(){
+        let current=sense_merge_input(db,&json!({"id":source}))?;
+        let selected=current["candidates"].as_array().unwrap().iter().find(|row|row["id"]==target);
+        if current["source"]!=p["source_snapshot"]||selected!=Some(&p["target_snapshot"]){return Err("义项已变化，请重新请求合并建议".into());}
+    }
     if source == target {
         return Err("请选择两个不同的义项".into());
     }
@@ -1292,6 +1358,11 @@ fn merge_senses(db: &Db, p: &V) -> Result<V> {
     }
     db.query("UPDATE occurrences SET sense_id=?1 WHERE sense_id=?2", &[target.clone(), source.clone()])?;
     crate::connections::merge(db,&source,&target)?;
+    let categories=db.query("SELECT code FROM sense_sil_memberships WHERE sense_id=?1 OR sense_id=?2",&[source.clone(),target.clone()])?;
+    if !categories.is_empty(){
+        db.query("DELETE FROM sense_sil WHERE sense_id=?1 AND code=''",&[target.clone()])?;
+        for row in categories {db.query("INSERT OR IGNORE INTO sense_sil VALUES(?1,?2)",&[target.clone(),row["code"].clone()])?;}
+    }
     db.write("DELETE FROM senses WHERE id=?1", &[source])?;
     db.write("UPDATE senses SET meaning=?1 WHERE id=?2", &[json!(meaning),target])?;
     reindex(db, &from["group_id"])?;
@@ -1427,6 +1498,7 @@ fn undo(db: &Db) -> Result<V> {
     )?;
     let u: V =
         serde_json::from_str(entry["payload"].as_str().unwrap()).map_err(|e| e.to_string())?;
+    if u["operation"]=="entry_pos_repair" {crate::pos_repair::undo_entry(db,&entry)?;return Ok(V::Null);}
     let source = &u["source"];
     let target = &u["target"];
     if u["operation"] == "merge" {
@@ -1539,6 +1611,8 @@ const BACKUP_TABLES: &[(&str, &[&str])] = &[
     ("group_vocabulary", &["group_id", "expression", "nuance"]),
     ("expressions", &["id", "lemma", "normalized"]),
     ("senses", &["id", "expression_id", "group_id", "meaning"]),
+    ("sense_origins", &["sense_id","etymology","mnemonic","user_edited"]),
+    ("sense_pos", &["sense_id","part_of_speech"]),
     ("sense_sil", &["sense_id", "code"]),
     ("custom_wordlists", &["id","name","normalized","description"]),
     ("wordlist_members", &["wordlist_id","sense_id"]),
@@ -1558,10 +1632,14 @@ const BACKUP_TABLES: &[(&str, &[&str])] = &[
             "context_meaning",
         ],
     ),
+    ("review_cards", &["sense_id","enabled","due","stability","difficulty","last_review","reps","lapses","last_occurrence"]),
+    ("review_attempts", &["id","sense_id","occurrence_id","started","finished","prompt","answer","meaning","context_meaning","draft","first_answer","hints","revealed","verdict","judgment","rating","override","elapsed_ms","due_before","due_after"]),
+    ("review_judgments", &["cache_key","result"]),
+    ("review_settings", &["id","auto_enabled","min_links","daily_new_limit"]),
 ];
 
 pub fn backup_data(db: &Db) -> Result<V> {
-    let mut data = json!({"version":11,"language":crate::languages::current(db)?});
+    let mut data = json!({"version":16,"language":crate::languages::current(db)?});
     for &(table, _) in BACKUP_TABLES {
         data[table] = json!(db.query(&format!("SELECT * FROM {table}"), &[])?);
     }
@@ -1589,7 +1667,7 @@ fn restore(db: &Db, p: &V) -> Result<V> {
     if p["language"].as_str().unwrap_or("en") != crate::languages::current(db)? {
         return Err("备份语言与当前学习空间不一致".into());
     }
-    if !matches!(p["version"].as_u64(), Some(1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11)) {
+    if !matches!(p["version"].as_u64(), Some(1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16)) {
         return Err("JSON 导出版本不兼容".into());
     }
     let defaults = db.query("SELECT pristine FROM tag_defaults WHERE id=1", &[])?;
@@ -1599,7 +1677,7 @@ fn restore(db: &Db, p: &V) -> Result<V> {
         }
     }
     for &(table, columns) in BACKUP_TABLES {
-        if db.one(&format!("SELECT count(*) AS count FROM {table}"), &[])?["count"] != 0 {
+        if table!="review_settings" && db.one(&format!("SELECT count(*) AS count FROM {table}"), &[])?["count"] != 0 {
             return Err("请在空词汇库中恢复 JSON，以避免覆盖现有数据".into());
         }
         if p["version"].as_u64().unwrap_or(0) < 5
@@ -1613,6 +1691,10 @@ fn restore(db: &Db, p: &V) -> Result<V> {
         if table == "tag_scopes" && p["version"].as_u64().unwrap_or(0) < 6 {
             continue;
         }
+        if table=="review_settings" && p["version"].as_u64().unwrap_or(0)<14 {continue;}
+        if table.starts_with("review_") && p["version"].as_u64().unwrap_or(0)<13 {continue;}
+        if table=="sense_pos" && p["version"].as_u64().unwrap_or(0)<16 {continue;}
+        if table=="sense_origins" && p["version"].as_u64().unwrap_or(0)<12 {continue;}
         if table=="relation_order" && p["version"].as_u64().unwrap_or(0)<11 {continue;}
         if matches!(table,"custom_wordlists"|"wordlist_members"|"sense_relations") && p["version"].as_u64().unwrap_or(0)<10 {continue;}
         if matches!(table,"epub_files"|"sense_sil") && p[table].is_null() { continue; }
@@ -1621,13 +1703,19 @@ fn restore(db: &Db, p: &V) -> Result<V> {
             .ok_or_else(|| format!("导出缺少 {table}"))?;
         let placeholders = vec!["?"; columns.len()].join(",");
         let sql = format!(
-            "INSERT INTO {table}({}) VALUES({placeholders})",
+            "INSERT {} INTO {table}({}) VALUES({placeholders})",
+            if table=="review_settings" {"OR REPLACE"} else {""},
             columns.join(",")
         );
         for row in rows {
             let values = columns
                 .iter()
                 .map(|&col| {
+                    if table=="review_settings" && col=="daily_new_limit" && p["version"].as_u64().unwrap_or(0)<15 {return Ok(json!(10));}
+                    if table.starts_with("review_") {return crate::review::backup_field(table,col,row);}
+                    if table=="sense_pos" && col=="part_of_speech" {return crate::pos_repair::checked_pos(&row[col]).map(|v|json!(v)).ok_or("义项词性无效".into());}
+                    if col=="user_edited" {return row[col].as_i64().filter(|n|[0,1].contains(n)).map(|n|json!(n)).ok_or("词源编辑标记无效".into());}
+                    if table=="sense_origins" && matches!(col,"etymology"|"mnemonic") {return field(row,col,400,false).map(|text|json!(text));}
                     if matches!(col, "start" | "end" | "page" | "offset") || (table=="relation_order" && col=="position") {
                         return row[col]
                             .as_i64()
@@ -1709,8 +1797,7 @@ fn restore(db: &Db, p: &V) -> Result<V> {
             if table == "occurrences" {
                 let (doc, start, end, surface, context) = selection(db, row)?;
                 if row["surface"] != surface || row["context"] != context ||
-                    !db.query("SELECT id FROM occurrences WHERE document_id=?1 AND start<?3 AND end>?2 LIMIT 1",
-                        &[doc,start,end])?.is_empty() {
+                    nested_occurrence(db,&doc,&start,&end)?.is_some() {
                     return Err("导出的标注与原文不一致或相互重叠".into());
                 }
             }
@@ -1738,6 +1825,8 @@ fn restore(db: &Db, p: &V) -> Result<V> {
         tags::install_unesco(db)?;
     }
     tags::mark_defaults_modified(db)?;
+    crate::sense_origins::backfill(db)?;
+    crate::review::ensure_settings(db)?;
     Ok(V::Null)
 }
 
@@ -1779,7 +1868,7 @@ pub fn run(db: &Db, op: &str, p: &V) -> Result<V> {
             let mut doc = db.one("SELECT documents.*,EXISTS(SELECT 1 FROM pdf_files WHERE document_id=id) AS pdf,EXISTS(SELECT 1 FROM epub_files WHERE document_id=id) AS epub FROM documents WHERE id=?1", &[key.clone()])?;
             doc["language"] = json!(crate::languages::current(db)?);
             let marks = db.query(
-                &format!("{MARKS} WHERE o.document_id=?1 ORDER BY o.start"),
+                &format!("{MARKS} WHERE o.document_id=?1 ORDER BY o.start,o.end,o.id"),
                 &[key],
             )?;
             Ok(json!({"document":doc,"marks":marks}))
@@ -1847,8 +1936,9 @@ pub fn run(db: &Db, op: &str, p: &V) -> Result<V> {
             let code = field(p,"code",32,false)?;
             let query = field(p,"q",200,false)?;
             let mut senses = db.query(
-                "SELECT s.id,s.group_id,e.lemma,s.meaning,o.context FROM senses s
+                "SELECT s.id,s.group_id,e.lemma,s.meaning,o.context,coalesce(origin.etymology,'') AS sense_etymology,coalesce(origin.mnemonic,'') AS sense_mnemonic,pos.part_of_speech AS entry_part_of_speech,pos.manual AS pos_manual FROM senses s
                  JOIN expressions e ON e.id=s.expression_id
+                 LEFT JOIN sense_origins origin ON origin.sense_id=s.id LEFT JOIN sense_pos_values pos ON pos.sense_id=s.id
                  LEFT JOIN occurrences o ON o.rowid=(SELECT min(m.rowid) FROM occurrences m WHERE m.sense_id=s.id)
                  WHERE (?1='' OR EXISTS(SELECT 1 FROM sense_sil_memberships m WHERE m.sense_id=s.id AND
                     (m.code=?1 OR (?2=1 AND m.code LIKE ?1 || '.%')))
@@ -1961,6 +2051,8 @@ pub fn run(db: &Db, op: &str, p: &V) -> Result<V> {
             Ok(json!(title))
         }
         "document_edit" => db.transaction(|| edit_document(db, p)),
+        "sense_merge_candidates" => sense_merge_input(db,p),
+        "sense_merge_selected" => db.transaction(||merge_selected_senses(db,p)),
         "sense_merge_options" => Ok(json!(db.query(
             "SELECT s.id,s.meaning,g.name AS group_name,
                 (SELECT count(*) FROM occurrences WHERE sense_id=s.id) AS links
@@ -1999,15 +2091,21 @@ pub fn run(db: &Db, op: &str, p: &V) -> Result<V> {
             Ok(V::Null)
         }),
         "backup" => db.transaction(|| backup_data(db)),
-        "learning_save" => {
-            let mark = id(p, "id")?;
-            let learning = learning_value(&p["learning"])?;
-            db.write(
-                "UPDATE occurrences SET learning=?1 WHERE id=?2",
-                &[learning, mark],
-            )?;
-            Ok(V::Null)
-        }
+        op if op.starts_with("review_") => crate::review::run(db,op,p),
+        "entry_pos_ai_apply" => crate::pos_repair::ai_apply(db,p),
+        "entry_pos_repair_preview" => db.snapshot(||crate::pos_repair::preview(db)),
+        "entry_pos_repair_apply" => crate::pos_repair::apply(db,p),
+        "entry_pos_repair_undo" => crate::pos_repair::undo(db,p),
+        "sense_pos" => crate::sense_pos::get(db,p),
+        "sense_pos_save" => crate::sense_pos::save(db,p),
+        "sense_origins" => crate::sense_origins::get(db,p),
+        "sense_origins_save" => db.transaction(||crate::sense_origins::save(db,p)),
+        "learning_save" => db.transaction(|| {
+            let mark=id(p,"id")?;let learning=learning_value(&p["learning"])?;
+            let sense=db.one("SELECT sense_id FROM occurrences WHERE id=?1",&[mark.clone()])?["sense_id"].clone();
+            crate::sense_origins::observe(db,&sense,&p["learning"])?;
+            db.write("UPDATE occurrences SET learning=?1 WHERE id=?2",&[learning,mark])?;Ok(V::Null)
+        }),
         "restore" => db.transaction(|| restore(db, p)),
         "group_save" | "annotate" => db.transaction(|| {
             let value = if op == "group_save" {
@@ -2122,6 +2220,202 @@ mod tests {
 
 
     #[test]
+    fn manually_selected_multi_merge_is_atomic_and_keeps_current_entry(){
+        let db=memory();let text="Prices plunged. They plunged. More plunged.";
+        let doc=import(&db,"Merge.txt","txt",text).unwrap();
+        let groups=[create(&db,"One"),create(&db,"Two"),create(&db,"Three")];
+        let mut ids=Vec::new();
+        for (i,offset) in [7,21,35].into_iter().enumerate(){
+            let mut selected=anchor(text,&doc,offset);selected["learning"]=json!({"entry_part_of_speech":"动词","usage_note":"用法","example":"They plunged.","related":[]});
+            annotate_at(&db,selected,&groups[i],&format!("快速下降{}",i));ids.push(group_senses(&db,&groups[i]).unwrap()[0]["id"].clone());
+        }
+        let selected=json!({"id":ids[0],"selected_ids":[ids[1],ids[2]]});
+        let input=selected_merge_input(&db,&selected).unwrap();assert_eq!(input["candidates"].as_array().unwrap().len(),2);
+        assert!(selected_merge_input(&db,&json!({"id":ids[0],"selected_ids":[ids[1],ids[1]]})).is_err());
+        assert!(selected_merge_input(&db,&json!({"id":ids[0],"selected_ids":[ids[0]]})).is_err());
+        let mut request=selected.clone();request["source_snapshot"]=input["source"].clone();request["target_snapshots"]=input["candidates"].clone();request["meaning"]=json!("迅速下降");
+        db.write("UPDATE senses SET meaning='新的释义' WHERE id=?1",&[ids[2].clone()]).unwrap();
+        assert!(run(&db,"sense_merge_selected",&request).is_err());
+        assert_eq!(db.one("SELECT count(*) AS n FROM senses",&[]).unwrap()["n"],3);
+        let fresh=selected_merge_input(&db,&selected).unwrap();request["source_snapshot"]=fresh["source"].clone();request["target_snapshots"]=fresh["candidates"].clone();
+        run(&db,"sense_merge_selected",&request).unwrap();
+        assert_eq!(db.one("SELECT count(*) AS n FROM senses",&[]).unwrap()["n"],1);
+        assert_eq!(db.one("SELECT count(*) AS n FROM occurrences WHERE sense_id=?1",&[ids[0].clone()]).unwrap()["n"],3);
+        assert_eq!(db.one("SELECT meaning FROM senses WHERE id=?1",&[ids[0].clone()]).unwrap()["meaning"],"迅速下降");
+    }
+
+    #[test]
+    fn ai_merge_candidates_require_same_known_pos_and_unchanged_snapshots(){
+        let db=memory();let text="Prices plunged. They plunged. More plunged.";
+        let doc=import(&db,"Merge.txt","txt",text).unwrap();
+        let a=create(&db,"First");let b=create(&db,"Second");let c=create(&db,"Noun");
+        for (offset,group,meaning,pos) in [(7,&a,"突然下降","动词"),(21,&b,"迅速下落","动词"),(35,&c,"骤降","名词")] {
+            let mut selected=anchor(text,&doc,offset);selected["learning"]=json!({"entry_part_of_speech":pos,"usage_note":"测试词性","example":"They plunged.","related":[]});
+            annotate_at(&db,selected,group,meaning);
+        }
+        let source=group_senses(&db,&a).unwrap()[0]["id"].clone();
+        let target=group_senses(&db,&b).unwrap()[0]["id"].clone();
+        let input=sense_merge_input(&db,&json!({"id":source})).unwrap();
+        assert_eq!(input["candidates"].as_array().unwrap().len(),1);assert_eq!(input["candidates"][0]["id"],target);
+        let mut request=json!({"source":source,"target":target,"meaning":"长期争吵；持续争执","source_snapshot":input["source"],"target_snapshot":input["candidates"][0]});
+        db.write("UPDATE senses SET meaning='变更后的释义' WHERE id=?1",&[target.clone()]).unwrap();
+        assert!(run(&db,"sense_merge",&request).is_err());
+        assert_eq!(group_senses(&db,&a).unwrap().len(),1);
+        let fresh=sense_merge_input(&db,&json!({"id":source})).unwrap();request["source_snapshot"]=fresh["source"].clone();request["target_snapshot"]=fresh["candidates"][0].clone();
+        db.write("INSERT INTO sense_sil VALUES(?1,'3.5.1')",&[source.clone()]).unwrap();
+        run(&db,"sense_merge",&request).unwrap();
+        assert_eq!(db.one("SELECT count(*) AS n FROM occurrences WHERE sense_id=?1",&[target.clone()]).unwrap()["n"],2);
+        assert_eq!(db.one("SELECT code FROM sense_sil WHERE sense_id=?1",&[target]).unwrap()["code"],"3.5.1");
+    }
+
+    #[test]
+    fn nested_annotations_are_independent_and_roundtrip() {
+        for reverse in [false,true] {
+            let db=memory();let doc=import(&db,"Nested","txt","xxx multitude of things").unwrap();
+            let save=|end|run(&db,"annotate",&json!({"document_id":doc,"start":4,"end":end,"lemma":if end==13 {"multitude"} else {"multitude of"},"meaning":"许多","ungrouped_capture":true}));
+            let (a,b)=if reverse {(16,13)} else {(13,16)};
+            let first=save(a).unwrap();let second=save(b).unwrap();
+            assert_ne!(first,second);assert_eq!(save(a).unwrap(),first);
+            assert_eq!(run(&db,"document",&json!({"id":doc})).unwrap()["marks"].as_array().unwrap().len(),2);
+            assert!(run(&db,"annotate",&json!({"document_id":doc,"start":14,"end":23,"lemma":"of things","meaning":"测试","ungrouped_capture":true})).unwrap_err().contains("重叠"));
+            let backup=run(&db,"backup",&json!({})).unwrap();
+            let restored=memory();run(&restored,"restore",&backup).unwrap();
+            assert_eq!(run(&restored,"document",&json!({"id":doc})).unwrap()["marks"].as_array().unwrap().len(),2);
+            let marks=run(&db,"document",&json!({"id":doc})).unwrap()["marks"].as_array().unwrap().clone();
+            let positions:Vec<V>=marks.iter().map(|mark|json!({"id":mark["id"],"start":mark["start"].as_u64().unwrap()+2})).collect();
+            run(&db,"document_edit",&json!({"id":doc,"original":"xxx multitude of things","content":"++xxx multitude of things","positions":positions})).unwrap();
+            let moved=run(&db,"document",&json!({"id":doc})).unwrap();
+            assert!(moved["marks"].as_array().unwrap().iter().all(|mark|mark["start"]==6));
+            run(&db,"mark_delete",&json!({"id":first,"document_id":doc})).unwrap();
+            assert_eq!(run(&db,"document",&json!({"id":doc})).unwrap()["marks"].as_array().unwrap().len(),1);
+        }
+    }
+
+    #[test]
+    fn shared_origins_roundtrip_and_legacy_backups_migrate_without_losing_contexts() {
+        let db=memory();let doc=import(&db,"Roots","txt","inspect inspected").unwrap();
+        let learning=json!({"usage_note":"语境用法","example":"They inspected it.","related":[],"etymology":"旧词源","mnemonic":"旧速记"});
+        let mark=run(&db,"annotate",&json!({"document_id":doc,"start":0,"end":7,"lemma":"inspect","meaning":"检查","learning":learning,"ungrouped_capture":true})).unwrap();
+        let sense=db.one("SELECT sense_id FROM occurrences WHERE id=?1",&[mark.clone()]).unwrap()["sense_id"].clone();
+        run(&db,"sense_origins_save",&json!({"id":sense,"etymology":"共享词根","mnemonic":"共享速记"})).unwrap();
+        run(&db,"learning_save",&json!({"id":mark,"learning":learning})).unwrap();
+        let shared=run(&db,"sense_origins",&json!({"id":sense})).unwrap();assert_eq!(shared["mnemonic"],"共享速记");
+        let document=run(&db,"document",&json!({"id":doc})).unwrap();assert_eq!(document["marks"][0]["sense_etymology"],"共享词根");
+        let list=run(&db,"sil_senses",&json!({"code":"unclassified","q":"inspect"})).unwrap();assert_eq!(list[0]["sense_mnemonic"],"共享速记");
+        let details=run(&db,"sense_connections",&json!({"id":sense})).unwrap();assert_eq!(details["sense"]["sense_etymology"],"共享词根");
+        let choices=candidates(&db,&json!({"document_id":doc,"start":8,"end":17})).unwrap();assert_eq!(choices["notes"][0]["sense_mnemonic"],"共享速记");
+        let backup=backup_data(&db).unwrap();assert_eq!(backup["version"],16);
+        let restored=memory();run(&restored,"restore",&backup).unwrap();assert_eq!(run(&restored,"sense_origins",&json!({"id":sense})).unwrap(),shared);
+        run(&db,"sense_origins_save",&json!({"id":sense,"etymology":"","mnemonic":""})).unwrap();
+        let blank=memory();run(&blank,"restore",&backup_data(&db).unwrap()).unwrap();
+        run(&blank,"learning_save",&json!({"id":mark,"learning":learning})).unwrap();
+        assert_eq!(run(&blank,"sense_origins",&json!({"id":sense})).unwrap()["etymology"],"");
+        let mut old=backup;old["version"]=json!(11);old.as_object_mut().unwrap().remove("sense_origins");
+        let legacy=memory();run(&legacy,"restore",&old).unwrap();assert_eq!(run(&legacy,"sense_origins",&json!({"id":sense})).unwrap()["etymology"],"旧词源");
+        let note=run(&legacy,"document",&json!({"id":doc})).unwrap();let raw:V=serde_json::from_str(note["marks"][0]["learning"].as_str().unwrap()).unwrap();assert_eq!(raw["usage_note"],"语境用法");
+    }
+
+    #[test]
+    fn library_sense_details_return_saved_learning_only_for_that_sense() {
+        let db=memory();let mut ids=Vec::new();let mut notes=Vec::new();
+        for (title,meaning,etymology) in [("Finance","银行","金融义的词源"),("River","河岸","河岸义的词源")] {
+            let doc=import(&db,title,"txt","bank").unwrap();
+            let mark=run(&db,"annotate",&json!({"document_id":doc,"start":0,"end":4,"lemma":"bank","meaning":meaning,"ungrouped_capture":true})).unwrap();
+            let learning=json!({"usage_note":meaning,"example":"This is a bank.","related":[],"etymology":etymology,"mnemonic":"速记"});
+            run(&db,"learning_save",&json!({"id":mark,"learning":learning})).unwrap();
+            ids.push(db.one("SELECT sense_id FROM occurrences WHERE id=?1",&[mark]).unwrap()["sense_id"].clone());notes.push(learning);
+        }
+        for i in 0..2 {
+            let detail=run(&db,"sense_connections",&json!({"id":ids[i]})).unwrap();
+            assert_eq!(detail["links"].as_array().unwrap().len(),1);assert_eq!(detail["links"][0]["surface"],"bank");
+            let stored:V=serde_json::from_str(detail["links"][0]["learning"].as_str().unwrap()).unwrap();assert_eq!(stored,notes[i]);
+        }
+        let rows=run(&db,"sil_senses",&json!({"code":"unclassified","q":"bank"})).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(),2);
+        for row in rows.as_array().unwrap(){assert!(row["links"][0]["learning"].is_string());}
+    }
+
+    #[test]
+    fn contextual_spelling_correction_does_not_override_independent_homograph_senses() {
+        let db=memory();
+        let sheep=import(&db,"Sheep","txt","Need to sheer your sheep?").unwrap();
+        let original=run(&db,"annotate",&json!({"document_id":sheep,"start":8,"end":13,"lemma":"shear","meaning":"剪羊毛","ungrouped_capture":true})).unwrap();
+        let original_sense=db.one("SELECT sense_id FROM occurrences WHERE id=?1",&[original.clone()]).unwrap()["sense_id"].clone();
+        assert!(!matching_inflections(&db,"sheer").unwrap().contains(&json!("shear")));
+        let spectacle=import(&db,"Spectacle","txt","The sheer spectacle made us laugh.").unwrap();
+        let select=json!({"document_id":spectacle,"start":4,"end":9});
+        let options=candidates(&db,&select).unwrap();assert!(options["notes"].as_array().unwrap().is_empty());
+        // The correction remains available for its original, identical passage.
+        let old=candidates(&db,&json!({"document_id":sheep,"start":8,"end":13})).unwrap();
+        assert_eq!(old["reused"][0]["id"],original_sense);
+        let absolute=run(&db,"annotate",&json!({"document_id":spectacle,"start":4,"end":9,"lemma":"sheer","meaning":"十足的；纯粹的（强调）","ungrouped_capture":true})).unwrap();
+        let cliff=import(&db,"Cliff","txt","A sheer cliff rose above us.").unwrap();
+        let steep=run(&db,"annotate",&json!({"document_id":cliff,"start":2,"end":7,"lemma":"sheer","meaning":"陡峭的；近乎垂直的","ungrouped_capture":true})).unwrap();
+        let absolute_sense=db.one("SELECT sense_id FROM occurrences WHERE id=?1",&[absolute]).unwrap()["sense_id"].clone();
+        let steep_sense=db.one("SELECT sense_id FROM occurrences WHERE id=?1",&[steep]).unwrap()["sense_id"].clone();
+        assert_ne!(absolute_sense,steep_sense);assert_ne!(absolute_sense,original_sense);
+        let fresh=import(&db,"Another spectacle","txt","We enjoyed the sheer spectacle.").unwrap();
+        let options=candidates(&db,&json!({"document_id":fresh,"start":15,"end":20})).unwrap();
+        let notes=options["notes"].as_array().unwrap();assert_eq!(notes.len(),2);
+        assert!(notes.iter().all(|note|note["lemma"]=="sheer"));
+        assert!(notes.iter().any(|note|note["id"]==absolute_sense));assert!(notes.iter().any(|note|note["id"]==steep_sense));
+        assert!(options["reused"].as_array().unwrap().is_empty());
+        let restored=memory();run(&restored,"restore",&backup_data(&db).unwrap()).unwrap();
+        let old=run(&restored,"document",&json!({"id":sheep})).unwrap();assert_eq!(old["marks"][0]["lemma"],"shear");assert_eq!(old["marks"][0]["meaning"],"剪羊毛");
+        assert_eq!(candidates(&restored,&json!({"document_id":fresh,"start":15,"end":20})).unwrap()["notes"].as_array().unwrap().len(),2);
+    }
+
+    #[test]
+    fn candidate_inflections_do_not_join_unrelated_shared_stems() {
+        let db=memory();let group=create(&db,"Strict forms");let mut ids=Vec::new();
+        for (word,meaning) in [("copulate","（动词）交配"),("mate","（动词）交配"),("mate","（名词）配偶；伴侣"),("mat","（名词）垫子"),("mats","（名词）混合物"),("matted","（形容词）缠结的"),("spawn","（使）大量产生"),("spawn","后代；子嗣（集合名词）")] {
+            let normalized=json!(normalize(word));let prior=db.query("SELECT id FROM expressions WHERE normalized=?1",&[normalized.clone()]).unwrap();
+            let expression=prior.first().map(|row|row["id"].clone()).unwrap_or_else(||{let key=json!(Uuid::new_v4().to_string());db.write("INSERT INTO expressions VALUES(?1,?2,?3)",&[key.clone(),json!(word),normalized]).unwrap();key});
+            let key=json!(Uuid::new_v4().to_string());db.write("INSERT INTO senses VALUES(?1,?2,?3,?4)",&[key.clone(),expression,group.clone(),json!(meaning)]).unwrap();ids.push(key);
+        }
+        let forms=matching_inflections(&db,"mating").unwrap();assert!(forms.contains(&json!("mate")));
+        for wrong in ["mat","mats","matted"]{assert!(!forms.contains(&json!(wrong)),"{wrong}");}
+        assert!(direct_english_form("running","run"));assert!(direct_english_form("huddled","huddle"));assert!(direct_english_form("quays","quay"));
+        assert!(!direct_english_form("mating","mat"));assert!(direct_english_form("mating","mate"));
+        let result=crate::connections::match_generated(&db,&json!({"id":ids[0],"kind":"synonym"}),&json!(["mating","spawning"])).unwrap();
+        let choices=result["choices"].as_array().unwrap();assert_eq!(choices.len(),2);
+        assert!(choices.iter().any(|row|row["target_id"]==ids[1]));assert!(choices.iter().any(|row|row["target_id"]==ids[6]));
+        assert!(choices.iter().all(|row|row["entry_part_of_speech"]=="动词"));
+        assert_eq!(result["source_entry_part_of_speech"],"动词");
+    }
+
+    #[test]
+    fn relation_generation_and_local_matching_respect_entry_pos() {
+        let db=memory();let doc=import(&db,"POS","txt","walk stroll stroll saunter").unwrap();let mut ids=Vec::new();let mut marks=Vec::new();
+        for (start,end,lemma,meaning,pos) in [(0,4,"walk","散步（名词）",Some("名词")),(5,11,"stroll","漫步（名词）",Some("noun")),(12,18,"stroll","闲逛（动词）",Some("动词")),(19,26,"saunter","闲逛",None)] {
+            let mark=run(&db,"annotate",&json!({"document_id":doc,"start":start,"end":end,"lemma":lemma,"meaning":meaning,"ungrouped_capture":true})).unwrap();
+            if let Some(pos)=pos {db.write("UPDATE occurrences SET learning=?1 WHERE id=?2",&[json!(json!({"entry_part_of_speech":pos,"part_of_speech":"动词"}).to_string()),mark.clone()]).unwrap();}
+            ids.push(db.one("SELECT sense_id FROM occurrences WHERE id=?1",&[mark.clone()]).unwrap()["sense_id"].clone());marks.push(mark);
+        }
+        let p=json!({"id":ids[0],"kind":"synonym","endpoint":"http://127.0.0.1/chat/completions","model":"mock"});
+        let input=crate::connections::generation_input(&db,&p).unwrap();assert_eq!(input["source"]["entry_part_of_speech"],"名词");
+        let words=json!(["stroll","saunter"]);
+        let matched=crate::connections::match_generated(&db,&p,&words).unwrap();let rows=matched["choices"].as_array().unwrap();
+        assert_eq!(rows.len(),2);assert_eq!(matched["pos_filtered"],1);
+        assert!(rows.iter().any(|row|row["target_id"]==ids[1]));assert!(!rows.iter().any(|row|row["target_id"]==ids[2]));
+        assert!(rows.iter().find(|row|row["target_id"]==ids[3]).unwrap()["entry_part_of_speech"].is_null());
+        assert_eq!(matched["source_entry_part_of_speech"],"名词");
+        let batch=crate::connections::recommendation_batch(&db,&p).unwrap();
+        assert_eq!(crate::ai::checked_relation_choices(&json!({"words":["stroll"]}),&batch).unwrap().as_array().unwrap().len(),1);
+        for kind in ["antonym","family","root"] {
+            let mut request=p.clone();request["kind"]=json!(kind);
+            let result=crate::connections::match_generated(&db,&request,&json!(["stroll"])).unwrap();
+            assert_eq!(result["choices"].as_array().unwrap().len(),if kind=="antonym"{1}else{2});
+        }
+        crate::connections::save_generated_cache(&db,&p,&input,&words).unwrap();
+        assert!(crate::connections::generated_cache(&db,&p,&input).unwrap().is_some());
+        db.write("UPDATE occurrences SET learning=?1 WHERE id=?2",&[json!(json!({"entry_part_of_speech":"动词"}).to_string()),marks[0].clone()]).unwrap();
+        let changed=crate::connections::generation_input(&db,&p).unwrap();
+        assert!(crate::connections::generated_cache(&db,&p,&changed).unwrap().is_none());
+        assert!(crate::connections::save_generated_cache(&db,&p,&input,&words).is_err());
+    }
+
+    #[test]
     fn generated_recommendations_match_local_senses_and_refresh_cached_words(){
         let db=memory();let group=create(&db,"Generated");let mut ids=Vec::new();
         for (word,meaning) in [("dock","码头"),("quay","岸边码头"),("quay","装卸平台")]{
@@ -2140,6 +2434,18 @@ mod tests {
         assert_eq!(result["choices"].as_array().unwrap().len(),2);assert_eq!(result["unmatched"],json!(["missing"]));
         crate::connections::save_generated_cache(&db,&p,&input,&words).unwrap();
         assert_eq!(crate::connections::generated_cache(&db,&p,&input).unwrap().unwrap(),words);
+        let mut family_request=p.clone();family_request["kind"]=json!("family");
+        let family_input=crate::connections::generation_input(&db,&family_request).unwrap();
+        assert_eq!(family_input["kind"],"family");assert!(crate::connections::generated_cache(&db,&family_request,&family_input).unwrap().is_none());
+        let family_words=json!(["docks","docked","docking"]);
+        crate::connections::save_generated_cache(&db,&family_request,&family_input,&family_words).unwrap();
+        assert_eq!(crate::connections::generated_cache(&db,&family_request,&family_input).unwrap().unwrap(),family_words);
+        assert_eq!(crate::connections::generated_cache(&db,&p,&input).unwrap().unwrap(),words);
+        // Shared-prompt-era caches must not be reused after splitting the tasks.
+        db.write("UPDATE relation_candidate_cache SET version=2",&[]).unwrap();
+        assert!(crate::connections::generated_cache(&db,&p,&input).unwrap().is_none());
+        assert!(crate::connections::generated_cache(&db,&family_request,&family_input).unwrap().is_none());
+        crate::connections::save_generated_cache(&db,&p,&input,&words).unwrap();
         let expression=json!(uuid::Uuid::new_v4().to_string());let added=json!(uuid::Uuid::new_v4().to_string());
         db.write("INSERT INTO expressions VALUES(?1,'missing','missing')",&[expression.clone()]).unwrap();
         db.write("INSERT INTO senses VALUES(?1,?2,?3,'新收录')",&[added.clone(),expression,group]).unwrap();
@@ -2271,7 +2577,7 @@ mod tests {
             assert!(run(&db,"relation_reorder",&json!({"id":a,"kind":kind,"target_ids":[b,b]})).is_err());
             assert!(run(&db,"relation_reorder",&json!({"id":a,"kind":kind,"target_ids":[b]})).is_err());
         }
-        let backup=backup_data(&db).unwrap();assert_eq!(backup["version"],11);
+        let backup=backup_data(&db).unwrap();assert_eq!(backup["version"],16);
         let restored=memory();run(&restored,"restore",&backup).unwrap();
         let restored_order=run(&restored,"sense_connections",&json!({"id":a})).unwrap();
         assert_eq!(restored_order["relations"][0]["target_id"],c);
@@ -2321,6 +2627,22 @@ mod tests {
         assert!(crate::ai::checked_relation_choices(&json!([]),&batch).unwrap().as_array().unwrap().is_empty());
         assert!(crate::ai::checked_relation_choices(&json!({"words":["test"]}),&batch).is_ok());
         assert!(crate::connections::recommendation_batch(&db,&json!({"id":ids[1],"kind":"synonym"})).unwrap().get("contexts").is_none());
+    }
+
+    #[test]
+    fn manual_base_form_never_reuses_an_inflected_storage_entry() {
+        let db=memory();let doc=import(&db,"Forms","txt","huddled huddled huddled").unwrap();
+        let first=run(&db,"annotate",&json!({"document_id":doc,"start":0,"end":7,"lemma":"huddled","meaning":"挤在一起","ungrouped_capture":true})).unwrap();
+        let old=db.one("SELECT sense_id FROM occurrences WHERE id=?1",&[first]).unwrap()["sense_id"].clone();
+        let input=json!({"document_id":doc,"start":8,"end":15,"user_lemma":"huddle"});
+        let options=candidates(&db,&input).unwrap();assert!(options["exact"].as_array().unwrap().is_empty());
+        let mut save=input.clone();save["sense_id"]=old;assert!(run(&db,"annotate",&save).is_err());
+        save["sense_id"]=V::Null;save["lemma"]=json!("huddled");save["meaning"]=json!("蜷缩；挤在一起");save["ungrouped_capture"]=json!(true);
+        run(&db,"annotate",&save).unwrap();
+        let marks=run(&db,"document",&json!({"id":doc})).unwrap()["marks"].as_array().unwrap().clone();assert_eq!(marks[1]["lemma"],"huddle");
+        assert_eq!(marks[1]["surface"],"huddled");assert_ne!(marks[0]["sense_id"],marks[1]["sense_id"]);
+        let later=candidates(&db,&json!({"document_id":doc,"start":16,"end":23,"user_lemma":"huddle"})).unwrap();
+        assert_eq!(later["exact"].as_array().unwrap().len(),1);assert_eq!(later["exact"][0]["lemma"],"huddle");
     }
 
     #[test]
@@ -2385,6 +2707,11 @@ mod tests {
             let next=import(&db,"Another passage","txt",surface).unwrap();
             let next_selection=json!({"document_id":next,"start":0,"end":surface.encode_utf16().count()});
             assert_eq!(candidates(&db,&next_selection).unwrap()["notes"][0]["lemma"],lemma,"learned form {language}");
+            let other=import(&db,"Different context","txt",&format!("Elsewhere {surface}.")).unwrap();
+            let mut different=json!({"document_id":other,"start":10,"end":10+surface.encode_utf16().count()});
+            assert!(candidates(&db,&different).unwrap()["notes"].as_array().unwrap().is_empty(),"historical alias must not decide another context {language}");
+            different["lookup_lemma"]=json!(lemma);
+            assert_eq!(candidates(&db,&different).unwrap()["notes"][0]["lemma"],lemma,"AI-confirmed headword lookup still works {language}");
             let backup=backup_data(&db).unwrap();
             let restored=memory();restored.write("UPDATE workspace_language SET code=?1 WHERE id=1",&[json!(language)]).unwrap();
             run(&restored,"restore",&backup).unwrap();
@@ -2765,9 +3092,7 @@ mod tests {
         let first = annotate_at(&db, anchors[0].clone(), &fall, "急剧下降");
         annotate_at(&db, anchors[1].clone(), &water, "突然跳入水中");
         annotate_at(&db, anchors[2].clone(), &duplicate, "急剧下降");
-        assert!(run(&db, "annotate", &anchors[0])
-            .unwrap_err()
-            .contains("重叠"));
+        assert_eq!(run(&db, "annotate", &anchors[0]).unwrap(),first);
         assert_eq!(
             run(&db, "list", &json!({"q":"plummet"})).unwrap()["groups"]
                 .as_array()
@@ -3238,4 +3563,58 @@ mod tests {
             .unwrap()
             .is_empty());
     }
+}
+
+// Review-only formatting: never change saved annotation contexts or their backup validation.
+fn excerpt_word(ch:char)->bool {
+    (ch.is_alphanumeric() && !matches!(ch as u32,0x3040..=0x30ff|0x3400..=0x9fff|0xac00..=0xd7af|0x20000..=0x3134f)) || matches!(ch,'\''|'’'|'-') || matches!(ch as u32,0x300..=0x36f)
+}
+fn review_fragment(content:&str,a:usize,b:usize,earlier:bool,later:bool)->String {
+    let line_start=content[..a].rfind(['\n','\r']).map_or(0,|i|i+1);
+    let line_end=content[b..].find(['\n','\r']).map_or(content.len(),|i|b+i);
+    let mut start=content[line_start..a].char_indices().rev().nth(239).map_or(line_start,|(i,_)|line_start+i);
+    let mut end=content[b..line_end].char_indices().nth(240).map_or(line_end,|(i,_)|b+i);
+    if start>line_start && content[..start].chars().next_back().is_some_and(excerpt_word) && content[start..a].chars().next().is_some_and(excerpt_word) {
+        while start<a && content[start..].chars().next().is_some_and(excerpt_word){start+=content[start..].chars().next().unwrap().len_utf8();}
+    }
+    if end<line_end && content[..end].chars().next_back().is_some_and(excerpt_word) && content[end..].chars().next().is_some_and(excerpt_word) {
+        while end>b && content[..end].chars().next_back().is_some_and(excerpt_word){end-=content[..end].chars().next_back().unwrap().len_utf8();}
+    }
+    let prefix=&content[start..a];let suffix=&content[b..end];
+    let prefix=if start>0||earlier{prefix.trim_start()}else{prefix};let suffix=if end<content.len()||later{suffix.trim_end()}else{suffix};
+    format!("{}{}⟦{}⟧{}{}",if start>0||earlier{"[…] "}else{""},prefix,&content[a..b],suffix,if end<content.len()||later{" […]"}else{""})
+}
+pub fn review_excerpt(db:&Db,occurrence:&V)->Result<String> {
+    let mark=db.one("SELECT document_id,start,end,surface FROM occurrences WHERE id=?1",&[occurrence.clone()])?;
+    let page=db.query("SELECT text AS content,offset FROM pdf_pages WHERE document_id=?1 AND offset<=?2 ORDER BY offset DESC LIMIT 1",&[mark["document_id"].clone(),mark["start"].clone()])?.pop();
+    let is_page=page.is_some();
+    let source=match page {Some(row)=>row,None=>db.one("SELECT content,0 AS offset FROM documents WHERE id=?1",&[mark["document_id"].clone()])?};
+    let offset=source["offset"].as_u64().unwrap_or(0) as usize;let text=source["content"].as_str().ok_or("原文不存在")?;
+    let a=byte_offset(text,(mark["start"].as_u64().ok_or("原文位置无效")? as usize).checked_sub(offset).ok_or("原文位置无效")?).ok_or("原文位置无效")?;
+    let b=byte_offset(text,(mark["end"].as_u64().ok_or("原文位置无效")? as usize).checked_sub(offset).ok_or("原文位置无效")?).ok_or("原文位置无效")?;
+    if text.get(a..b)!=mark["surface"].as_str(){return Err("原文位置已变化".into());}
+    let later=is_page && !db.query("SELECT 1 FROM pdf_pages WHERE document_id=?1 AND offset>?2 LIMIT 1",&[mark["document_id"].clone(),json!(offset)])?.is_empty();
+    Ok(review_fragment(text,a,b,offset>0,later))
+}
+
+#[cfg(test)]mod review_excerpt_tests {
+ use super::*;
+ #[test]fn excerpts_mark_only_omitted_edges_and_preserve_whole_words(){
+  assert_eq!(review_fragment("A word here.",2,6,false,false),"A ⟦word⟧ here.");
+  let text=format!("prefix {} target {} conclusion","ancestors ".repeat(40),"history ".repeat(40));let a=text.find("target").unwrap();let result=review_fragment(&text,a,a+6,false,false);
+  assert!(result.starts_with("[…] "));assert!(result.ends_with(" […]"));assert!(!result.contains("n ancestors"));assert!(!result.ends_with("histor […]"));assert!(result.contains("⟦target⟧"));
+  let text=format!("target {} tail","word ".repeat(80));assert!(!review_fragment(&text,0,6,false,false).starts_with("[…]"));
+  assert_eq!(review_fragment("A word.",2,6,true,true),"[…] A ⟦word⟧. […]");
+ }
+ #[test]fn unicode_boundaries_do_not_split_accents_or_cjk(){let text=format!("{} mål {}","école ".repeat(60),"中文".repeat(160));let a=text.find("mål").unwrap();let out=review_fragment(&text,a,a+"mål".len(),false,false);assert!(out.contains("⟦mål⟧"));assert!(out.ends_with(" […]"));assert!(out.contains("中文"));}
+}
+
+#[cfg(test)]mod review_pdf_excerpt_tests {
+ use super::*;
+ #[test]fn pdf_excerpts_use_page_offsets_and_utf16_without_loading_pdf_bytes(){
+  let db=Db::open(std::path::Path::new(":memory:")).unwrap();
+  db.batch("CREATE TABLE documents(id TEXT,content TEXT);CREATE TABLE pdf_pages(document_id TEXT,offset INTEGER,text TEXT);CREATE TABLE occurrences(id TEXT,document_id TEXT,start INTEGER,end INTEGER,surface TEXT);INSERT INTO documents VALUES('d','');INSERT INTO pdf_pages VALUES('d',0,'😀 word.'),('d',10,'A word.');INSERT INTO occurrences VALUES('first','d',3,7,'word'),('second','d',12,16,'word');").unwrap();
+  assert_eq!(review_excerpt(&db,&json!("first")).unwrap(),"😀 ⟦word⟧. […]");
+  assert_eq!(review_excerpt(&db,&json!("second")).unwrap(),"[…] A ⟦word⟧.");
+ }
 }

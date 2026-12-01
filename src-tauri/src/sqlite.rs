@@ -37,6 +37,7 @@ extern "C" {
         free: Handle,
     ) -> c_int;
     fn sqlite3_bind_int64(stmt: Handle, index: c_int, value: i64) -> c_int;
+    fn sqlite3_bind_double(stmt: Handle, index: c_int, value: f64) -> c_int;
     fn sqlite3_bind_null(stmt: Handle, index: c_int) -> c_int;
     fn sqlite3_step(stmt: Handle) -> c_int;
     fn sqlite3_column_count(stmt: Handle) -> c_int;
@@ -131,6 +132,7 @@ impl Db {
                     Value::Number(n) if n.is_i64() => {
                         sqlite3_bind_int64(stmt.0, index, n.as_i64().unwrap())
                     }
+                    Value::Number(n) if n.as_f64().is_some_and(f64::is_finite) => sqlite3_bind_double(stmt.0,index,n.as_f64().unwrap()),
                     Value::Null => sqlite3_bind_null(stmt.0, index),
                     _ => return Err("SQL 参数类型错误".into()),
                 }

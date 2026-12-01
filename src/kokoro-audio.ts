@@ -16,9 +16,9 @@ export function phonemeIds(ipa:string, locale:'en-GB'|'en-US') {
     .replace(/ɝ/g,'ɜɹ').replace(/ɻ|r/g,'ɹ').replace(/g/g,'ɡ')
     .replace(/ɫ/g,'l').replace(/([lmnŋ])\u0329/g,'ə$1')
     .replace(/\s+/g,' ')
-    // Kokoro can voice a word-initial stress token before the onset.
-    // Put that token immediately before the first vowel of the word.
-    .replace(/(^| )([ˈˌ])([bdfhjklmnprstvwxzðʤɡŋθɹɾʃʧʒʔ]+)(?=[AIOWYaeiouɑɐɒæɔəɚɛɜɪʊʌᵻ])/g,'$1$3$2')
+    // Kokoro can voice a stress token before a syllable onset.
+    // Align every stressed syllable with its vowel, including word-medial stress.
+    .replace(/([ˈˌ])([bdfhjklmnprstvwxzðʤɡŋθɹɾʃʧʒʔ]+)(?=[AIOWYaeiouɑɐɒæɔəɚɛɜɪʊʌᵻ])/g,'$2$1')
     .trim();
   // A length mark is expected by the British model. American input uses plain vowels.
   const text = locale==='en-US' ? phonemes.replace(/ː/g,'') : phonemes;

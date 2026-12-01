@@ -1,3 +1,4 @@
+import {annotationSegments} from './annotations.js';
 import type {TextSearchJump} from './text-search.js';
 import {currentLanguage} from './languages.js';
 import {ReaderToolbar,pageTurnDirection} from './reader-toolbar.js';
@@ -58,7 +59,7 @@ function align(doc:Document, content:string, start:number, end:number):Anchor[] 
 
 export function EpubReader<M extends Mark>({id,content,layout,marks,focused,searchJump,visible,toolbar,navigation,onSelect,onMark}:{
   id:string;content:string;layout:string;marks:M[];focused:string;searchJump?:TextSearchJump|null;visible:boolean;toolbar:HTMLElement|null;navigation:ReaderNavigationState;
-  onSelect:(selection:{document_id:string;surface:string;start:number;end:number},double:boolean)=>void;onMark:(mark:M)=>void;
+  onSelect:(selection:{document_id:string;surface:string;start:number;end:number},double:boolean)=>void;onMark:(mark:M|M[])=>void;
 }) {
   const isVisible=useRef(visible);
   isVisible.current=visible;
@@ -66,6 +67,8 @@ export function EpubReader<M extends Mark>({id,content,layout,marks,focused,sear
   const view=useRef<View|null>(null);
   const sections=useRef(new Map<number,Anchor[]>());
   const overlays=useRef(new Map<string,string>());
+  const painted=useRef(new Map<string,string>());
+  const annotationGroups=useRef(new Map<string,M[]>());
   const callbacks=useRef({onSelect,onMark,marks});
   callbacks.current={onSelect,onMark,marks};
   const [zoom,setZoom] = useState(1);
@@ -253,7 +256,7 @@ export function EpubReader<M extends Mark>({id,content,layout,marks,focused,sear
             if (offsetAtPoint<first || offsetAtPoint>last) continue;
             const start = anchor.offsets[first], end = anchor.offsets[last];
             if (start<0 || end<=start || content.slice(start,end)!==word.segment) continue;
-            const existing = callbacks.current.marks.find(mark=>mark.start<=start && mark.end>=end);
+            const existing = callbacks.current.marks.find(mark=>mark.start===start && mark.end===end);
             if (existing) callbacks.current.onMark(existing);
             else callbacks.current.onSelect({document_id:id,start,end,surface:content.slice(start,end)},true);
             return true;
@@ -289,7 +292,7 @@ export function EpubReader<M extends Mark>({id,content,layout,marks,focused,sear
           if (lastSelection===signature) return true;
           lastSelection=signature;
           setError('');
-          const existing = double && callbacks.current.marks.find(mark=>mark.start<=start && mark.end>=end);
+          const existing = callbacks.current.marks.find(mark=>mark.start===start && mark.end===end);
           if (existing) callbacks.current.onMark(existing);
           else callbacks.current.onSelect({document_id:id,start,end,surface},double);
           return true;
@@ -332,8 +335,9 @@ export function EpubReader<M extends Mark>({id,content,layout,marks,focused,sear
       renderer.addEventListener('show-annotation',event=>{
         const {value,range}=(event as CustomEvent<{value:string;range:Range}>).detail;
         if (range.startContainer.ownerDocument?.getSelection()?.isCollapsed===false) return;
-        const mark=callbacks.current.marks.find(mark=>overlays.current.get(mark.id)===value);
-        if (mark) callbacks.current.onMark(mark);
+        const entry=[...painted.current].find(([,cfi])=>cfi===value);
+        const group=entry && annotationGroups.current.get(entry[0]);
+        if (group) callbacks.current.onMark(group);
       });
       renderer.addEventListener('load',event=>attach((event as CustomEvent<{doc:Document;index:number}>).detail));
       poll=window.setInterval(()=>{
@@ -350,16 +354,17 @@ export function EpubReader<M extends Mark>({id,content,layout,marks,focused,sear
           group.style.pointerEvents='visiblePainted';
           group.style.cursor='pointer';
           group.addEventListener('click',click=>{
-            const mark=callbacks.current.marks.find(mark=>mark.id===annotation.id);
-            if (!mark) return;
+            const marks=annotationGroups.current.get(annotation.id);
+            if (!marks || window.getSelection()?.isCollapsed===false) return;
             click.stopPropagation();
-            callbacks.current.onMark(mark);
+            callbacks.current.onMark(marks);
           });
           for (const rect of rects) {
             const shapes = [
               {x:rect.left,y:rect.top,width:rect.width,height:rect.height,fill:'#a8ce88','fill-opacity':.35,rx:3},
               {x:rect.left,y:rect.bottom-2,width:rect.width,height:2,fill:'#56886b'},
             ];
+            if ((annotationGroups.current.get(annotation.id)?.length ?? 0)>1) shapes.push({x:rect.left,y:rect.bottom-5,width:rect.width,height:1,fill:'#56886b'});
             for (const attributes of shapes) {
               const shape=document.createElementNS(group.namespaceURI,'rect');
               for (const [name,value] of Object.entries(attributes)) shape.setAttribute(name,String(value));
@@ -375,14 +380,15 @@ export function EpubReader<M extends Mark>({id,content,layout,marks,focused,sear
       await renderer.init({lastLocation:readReaderPreference(positionKey)});
       if (alive) setReady(true);
     })().catch(()=>{if(alive)setError('无法打开原版 EPUB');});
-    return ()=>{alive=false;listeners.abort();window.clearInterval(poll);searchVersion.current++;renderer?.close();renderer?.remove();view.current=null;sections.current.clear();overlays.current.clear();};
+    return ()=>{alive=false;listeners.abort();window.clearInterval(poll);searchVersion.current++;renderer?.close();renderer?.remove();view.current=null;sections.current.clear();overlays.current.clear();painted.current.clear();annotationGroups.current.clear();};
   },[id,content,layout,positionKey]);
 
   useEffect(()=>{
     const reader=view.current;
     if (!ready || !reader) return;
-    for (const [id,cfi] of overlays.current) void reader.deleteAnnotation({id,value:cfi}).catch(()=>{});
+    for (const [id,cfi] of painted.current) void reader.deleteAnnotation({id,value:cfi}).catch(()=>{});
     overlays.current.clear();
+    painted.current.clear();annotationGroups.current.clear();
     for (const mark of marks) for (const [index,anchors] of sections.current) {
       const start=anchors.find(anchor=>anchor.offsets.includes(mark.start));
       const end=[...anchors].reverse().find(anchor=>anchor.offsets.includes(mark.end));
@@ -392,8 +398,23 @@ export function EpubReader<M extends Mark>({id,content,layout,marks,focused,sear
       range.setEnd(end.node,end.offsets.indexOf(mark.end));
       const cfi=reader.getCFI(index,range);
       overlays.current.set(mark.id,cfi);
-      void reader.addAnnotation({id:mark.id,value:cfi}).catch(()=>{});
+
       break;
+    }
+    for (const [index,anchors] of sections.current) {
+      if (!anchors.length) continue;
+      const from=anchors[0].offsets.find(offset=>offset>=0)!,to=anchors[anchors.length-1] .offsets.filter(offset=>offset>=0).at(-1)!;
+      for(const segment of annotationSegments(marks,from,to)) {
+        if(!segment.marks.length)continue;
+        const start=anchors.find(anchor=>anchor.offsets.includes(segment.start));
+        const end=[...anchors].reverse().find(anchor=>anchor.offsets.includes(segment.end));
+        if(!start||!end)continue;
+        const range=start.node.ownerDocument.createRange();
+        range.setStart(start.node,start.offsets.indexOf(segment.start));range.setEnd(end.node,end.offsets.indexOf(segment.end));
+        const key=`annotation:${index}:${segment.start}:${segment.end}`,cfi=reader.getCFI(index,range);
+        painted.current.set(key,cfi);annotationGroups.current.set(key,segment.marks);
+        void reader.addAnnotation({id:key,value:cfi}).catch(()=>{});
+      }
     }
   },[ready,marks,revision]);
 

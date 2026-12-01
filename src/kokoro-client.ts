@@ -70,3 +70,11 @@ async function playKokoroInput(variant:KokoroVariant,readIpa:()=>string|Promise<
   source.start();
   return source;
 }
+
+
+// Synthesis without playback, loaded on demand by the answer speech button.
+export async function kokoroTextAudio(variant:KokoroVariant,text:string,locale:'en-GB'|'en-US'){
+ const {toIPA}=await import(new URL('./phonemize.mjs',import.meta.url).href) as typeof import('phonemize');
+ const ipa=toIPA(text,locale).replace(/[.,!?;:…—–“”‘’()]/g,' ');
+ return kokoroAudio(variant,ipa,locale);
+}

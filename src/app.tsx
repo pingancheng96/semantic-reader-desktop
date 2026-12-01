@@ -1,3 +1,13 @@
+import {SenseMergeButton} from './sense-merge.js';
+import {contextPosLabel} from './context-pos.js';
+import {SensePosEditor,type SensePosFields} from './sense-pos.js';
+import {PosRepairSettings} from './pos-repair.js';
+import {openReadingTab,closeReadingTab,type ReadingTab} from './reading-tabs.js';
+import {ReviewPage,ReviewEnroll} from './review.js';
+import {originsFrom,type OriginsFields} from './origins-data.js';
+import {SenseOrigins} from './sense-origins.js';
+import {differentPos,entryPosLabel} from './sense-reuse.js';
+import {annotationSegments} from './annotations.js';
 import {WordGraph} from './word-graph.js';
 import {ConnectionsPanel,ConnectionsDialog,WordlistsPage} from './connections.js';
 import {languages,currentLanguage,explanationLanguage,languageKey} from './languages.js';
@@ -21,8 +31,8 @@ const {useState, useEffect, useLayoutEffect, useMemo, useRef} = React;
 type Item = {id: string; title: string; format: 'md' | 'txt'; source_url?: string | null};
 type Group = {sil_code?:string|null; id: string; name: string; description: string};
 type Vocabulary = {expression: string; nuance: string};
-type Sense = {id: string; lemma: string; meaning: string; group_id: string};
-type Mark = {id: string; document_id: string; title: string; sense_id: string; start: number; end: number;
+type Sense = OriginsFields & SensePosFields & {id: string; lemma: string; meaning: string; group_id: string};
+type Mark = OriginsFields & SensePosFields & {id: string; document_id: string; title: string; sense_id: string; start: number; end: number;
   surface: string; context: string; context_meaning?:string|null; lemma: string; meaning: string; group_id: string; group_name: string; learning?: string | null};
 type Snapshot = {id:string; timestamp:number; safety:boolean};
 const snapshotLabel = (snapshot:Snapshot) =>
@@ -39,7 +49,8 @@ type Learning = {usage_note: string; example: string; etymology?:string|null; mn
   ipa_uk?:string|null; ipa_us?:string|null; part_of_speech?:string|null; entry_part_of_speech?:string|null;
   related: {expression: string; kind: 'synonym' | 'related' | 'collocation'; note: string}[]};
 type LemmaDecision={requested:string;used:string;accepted:boolean;forced:boolean;reason:string;reason_missing:boolean};
-type Suggestion = {lemma_decision?:LemmaDecision;suggestion: {lemma: string; meaning: string; context_meaning:string; group_id: string | null; sense_id?: string | null; lemma_reason?:string|null; group_reason?: string | null;
+type UsageStep={stage:string;total_tokens?:number|null};
+type Suggestion = {usage_steps?:UsageStep[];lemma_decision?:LemmaDecision;suggestion: {lemma: string; meaning: string; context_meaning:string; group_id: string | null; sense_id?: string | null; reuse_reason?:string|null; related_sense_id?:string|null; lemma_reason?:string|null; group_reason?: string | null;
   sil_code?:string|null; group_name?: string; group_description?: string; group_vocabulary?: {expression:string; note:string}[]; confidence: number; learning: Learning}; usage?: {total_tokens?: number|null}; group_check_failed?:boolean; lemma_check_failed?:boolean; candidates?:Candidates};
 const blank = (): GroupFields => ({name: '', description: '', vocabulary: ''});
 const empty: Library = {documents: [], groups: [], undo: 0};
@@ -96,21 +107,21 @@ function Pronunciation({ipa, word, locale}: {ipa?:string|null; word:string; loca
 
 function WordHeading({surface,pos}: {surface:string;pos?:string|null}) {
   return <header className="word-heading">
-    <p className="muted">原文词形{pos?.trim() && <> · {pos.trim()}</>}</p>
+    <p className="muted">原文词形{pos?.trim() && <> · {contextPosLabel(pos)}</>}</p>
     <h2 lang={currentLanguage().code}>{surface}</h2>
   </header>;
 }
 
-function LearningPanel({learning, word, hideIpa, hidePos}: {learning: Learning; word:string; hideIpa?:boolean; hidePos?:boolean}) {
+function LearningPanel({learning, word, hideIpa, hidePos,hideOrigins}: {learning: Learning; word:string; hideIpa?:boolean; hidePos?:boolean;hideOrigins?:boolean}) {
   const kinds = {synonym:'近义表达', related:'相关概念', collocation:'常见搭配'};
   return <section className="learning">
-    {!hidePos && learning.part_of_speech && <p className="muted">语境词性（AI） · {learning.part_of_speech}</p>}
+    {!hidePos && learning.part_of_speech && <p className="muted">语境词性（AI） · {contextPosLabel(learning.part_of_speech)}</p>}
     {!hideIpa && currentLanguage().code==='en' && (learning.ipa_uk || learning.ipa_us) && <details className="legacy-ipa">
       <summary>笔记保存的 AI 音标</summary>
       <dl className="word-details"><dt>英式</dt><dd><Pronunciation ipa={learning.ipa_uk} word={word} locale="en-GB"/></dd>
         <dt>美式</dt><dd><Pronunciation ipa={learning.ipa_us} word={word} locale="en-US"/></dd></dl>
     </details>}
-    {(learning.etymology || learning.mnemonic) && <section className="word-origins">
+    {!hideOrigins && (learning.etymology || learning.mnemonic) && <section className="word-origins">
       <h3>词源与速记 <small className="muted">AI</small></h3>
       {learning.etymology && <p><b>词源</b> · {learning.etymology}</p>}
       {learning.mnemonic && <p><b>速记</b> · {learning.mnemonic}</p>}
@@ -287,7 +298,7 @@ function SilRelatedSenses({id,domains,openCategory}:{
 }
 
 type SaveSenseMeaning=(id:string,previous:string,meaning:string)=>Promise<void>;
-function SenseGlossEditor({sense,ai,busy,onSave}:{sense:Sense;ai?:{endpoint:string;model:string};busy:boolean;onSave:SaveSenseMeaning}) {
+function SenseGlossEditor({sense,ai,busy,onSave,hidePos=false}:{sense:Sense;ai?:{endpoint:string;model:string};busy:boolean;onSave:SaveSenseMeaning;hidePos?:boolean}) {
   const [editing,setEditing]=useState(false);
   const [draft,setDraft]=useState(sense.meaning);
   const [working,setWorking]=useState(false);
@@ -295,10 +306,11 @@ function SenseGlossEditor({sense,ai,busy,onSave}:{sense:Sense;ai?:{endpoint:stri
   const [status,setStatus]=useState('');
   const generation=useRef(0);
   useEffect(()=>()=>{generation.current++;},[sense.id]);
-  if(!editing)return <button type="button" className="quiet sense-gloss-edit" disabled={busy} onClick={()=>{
+  if(!editing)return <div>{!hidePos&&<SensePosEditor key={sense.id} id={sense.id} initial={sense.entry_part_of_speech} manual={sense.pos_manual} busy={busy}/>}<button type="button" className="quiet sense-gloss-edit" disabled={busy} onClick={()=>{
     setDraft(sense.meaning);setError('');setStatus('');setEditing(true);
-  }}>编辑通用释义</button>;
+  }}>编辑通用释义</button><SenseMergeButton id={sense.id} ai={ai} busy={busy}/></div>;
   return <div className="sense-gloss-editor" role="group" aria-label={`编辑 ${sense.lemma} 的通用释义`}>
+    {!hidePos&&<SensePosEditor key={sense.id} id={sense.id} initial={sense.entry_part_of_speech} manual={sense.pos_manual} busy={busy}/>}
     <label>通用释义<textarea value={draft} maxLength={1200} disabled={busy || working} onChange={event=>setDraft(event.target.value)} autoFocus/></label>
     <small className="muted">保存后会更新该义项的所有链接，本句释义单独保留。</small>
     <div className="row">
@@ -374,6 +386,8 @@ function SilSenseList({category,query,library,busy,onCount,openCategory,openDocu
           </small>
         </summary>
           <SenseGlossEditor sense={row} ai={ai} busy={busy} onSave={editMeaning}/>
+          <ReviewEnroll id={row.id}/>
+          <SenseOrigins id={row.id} initial={originsFrom(row)} ai={ai}/>
           <ConnectionsPanel sense={row} ai={ai} busy={busy} revision={connectionRevision} onChanged={connectionChanged} openSense={openSense} viewGraph={viewGraph}/>
           {row.sil_diagnostic != null && <details>
             <summary>查看上次 AI 分类排错记录</summary>
@@ -660,13 +674,13 @@ function captureReadingAnchor(area:HTMLElement) {
 function Reader({data, visible, focused, searchJump, onMark, onSelect, editing, busy, beginEdit, cancel, save, toolbar, scrollPosition, navigation, readingAnchor, notesCollapsed}: {
   toolbar:HTMLElement|null; scrollPosition:{current:number}; navigation:ReaderNavigationState;
   readingAnchor:{current:ReturnType<typeof captureReadingAnchor>}; notesCollapsed:boolean;
-  data: Read; visible: boolean; focused: string; searchJump?:TextSearchJump|null; onMark: (m: Mark) => void;
+  data: Read; visible: boolean; focused: string; searchJump?:TextSearchJump|null; onMark: (m: Mark | Mark[]) => void;
   onSelect: (s: Selection, doubleClick: boolean) => void;
   editing:boolean; busy:boolean; beginEdit:()=>void; cancel:()=>void; save:(edit:EditedDocument)=>void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const scrollArea = useRef<HTMLDivElement>(null);
-  const [zoom,setZoom] = useState(1);
+  const [zoom,setZoom] = useState(()=>{const saved=Number(readReaderPreference(`textZoom:${data.document.id}`));return Number.isFinite(saved)&&saved>=.5&&saved<=3?saved:1;});
   function turn(step:number) {
     const area = scrollArea.current;
     if (area) area.scrollTop += step * area.clientHeight;
@@ -905,7 +919,7 @@ function Reader({data, visible, focused, searchJump, onMark, onSelect, editing, 
     if (editing || !ref.current) return;
     const s = selectedOffsets(ref.current,content,window.getSelection());
     if (!s) return;
-    const existing = doubleClick && data.marks.find(mark => mark.start <= s.start && mark.end >= s.end);
+    const existing = data.marks.find(mark => mark.start === s.start && mark.end === s.end);
     if (existing) { onMark(existing); return; }
     onSelect({...s,document_id:id}, doubleClick);
   }
@@ -924,29 +938,16 @@ function Reader({data, visible, focused, searchJump, onMark, onSelect, editing, 
     if (cursor < end) nodes.push(content.slice(cursor,end));
     return nodes;
   }
-  let markIndex = 0;
   function decorate(start: number, text: string): ReactNode[] {
-    const end = start + text.length;
-    while (data.marks[markIndex]?.end <= start) markIndex++;
-    const nodes: ReactNode[] = [];
-    let cursor = start;
-    for (let i = markIndex; data.marks[i]?.start < end; i++) {
-      const m = data.marks[i];
-      const a = Math.max(start,m.start);
-      const b = Math.min(end,m.end);
-      if (a > cursor) nodes.push(...highlight(cursor,a));
-      nodes.push(<a key={m.id} id={a === m.start ? 'mark-' + m.id : undefined} href={'#mark-' + m.id}
-        title={m.meaning} className={focused === m.id ? 'focused' : ''}
-        onClick={e => {
-          e.preventDefault();
-          window.getSelection()?.removeAllRanges();
-          onMark(m);
-        }}>
-        {highlight(a,b)}</a>);
-      cursor = b;
-    }
-    if (cursor < end) nodes.push(...highlight(cursor,end));
-    return nodes;
+    return annotationSegments(data.marks,start,start+text.length).flatMap<ReactNode>(segment=>{
+      const {start:a,end:b,marks}=segment;
+      if (!marks.length) return highlight(a,b);
+      return [<a key={a} href={'#mark-'+marks[0].id} title={marks.map(m=>m.surface+' · '+m.meaning).join('\n')}
+        className={[marks.some(m=>m.id===focused)?'focused':'',marks.length>1?'overlapping':''].join(' ')}
+        onClick={event=>{event.preventDefault();if(window.getSelection()?.isCollapsed===false)return;onMark(marks);}}>
+        {marks.filter(m=>m.start===a).map(m=><span key={m.id} id={'mark-'+m.id}/>)}
+        {highlight(a,b)}</a>];
+    });
   }
   function renderWeb(node: WebNode, index: number): ReactNode {
     const className = captions.has(node) ? 'web-caption' : undefined;
@@ -1054,8 +1055,18 @@ function LibrarySearch({value,disabled,onSearch}:{value:string;disabled:boolean;
   </form>;
 }
 
+function AnnotationPicker({marks,onChoose,onClose}:{marks:Mark[];onChoose:(mark:Mark)=>void;onClose:()=>void}) {
+  const dialog=useRef<HTMLDialogElement>(null);
+  useEffect(()=>{dialog.current?.showModal();},[]);
+  return ReactDOM.createPortal(<dialog ref={dialog} className="annotation-picker" onCancel={onClose}>
+    <h3>查看哪个标注？</h3>
+    {marks.map(mark=><button key={mark.id} onClick={()=>onChoose(mark)}><strong>{mark.surface}</strong><span>{mark.meaning}</span></button>)}
+    <button onClick={onClose}>取消</button>
+  </dialog>,document.body);
+}
+
 function App() {
-  const [mode,setMode] = useState<'texts'|'reader'|'library'|'settings'|'help'|'wordlists'|'graph'>('texts');
+  const [mode,setMode] = useState<'texts'|'reader'|'library'|'settings'|'help'|'wordlists'|'graph'|'review'>('texts');
   const [connectionRevision,setConnectionRevision]=useState(0);
   const [connectionSense,setConnectionSense]=useState<string|null>(null);
   const [graphStart,setGraphStart]=useState<{id:string;token:number}|null>(null);
@@ -1068,6 +1079,9 @@ function App() {
   const [query,setQuery] = useState('');
   const [filter,setFilter] = useState('');
   const [read,setRead] = useState<Read | null>(null);
+  const [readingTabs,setReadingTabs]=useState<ReadingTab[]>([]);
+  const tabNotes=useRef(new Map<string,string>());
+  useEffect(()=>{setReadingTabs(tabs=>tabs.map(tab=>{const doc=lib.documents.find(d=>d.id===tab.id);return doc&&doc.title!==tab.title?{...tab,title:doc.title}:tab;}));},[lib.documents]);
   const [editing,setEditing] = useState(false);
   const navigation = useReaderNavigation();
   const [recentDocuments,setRecentDocuments] = useState<Record<string,number>>(()=>{
@@ -1109,6 +1123,7 @@ function App() {
   const [attachSense,setAttachSense] = useState('');
   const [newFields,setNewFields] = useState(blank);
   const [aiNote,setAiNote] = useState('');
+  const [usageSteps,setUsageSteps]=useState<UsageStep[]>([]);
   const [learning,setLearning] = useState<Learning | null>(null);
   const [markSuggestion,setMarkSuggestion] = useState<{id: string; learning: Learning} | null>(null);
   const [groupFields,setGroupFields] = useState(blank);
@@ -1221,12 +1236,37 @@ function App() {
     invalidateSuggestion();
     autoAnalysis.current = false;
     manualLemma.current=null;setForceLemma(false);setLemmaDecision(null);
-    setSelection(null); setCandidate(null); setActiveMark(null); setAiNote(''); setLearning(null); setMarkSuggestion(null);
+    setSelection(null); setCandidate(null); setActiveMark(null); setAiNote('');setUsageSteps([]); setLearning(null); setMarkSuggestion(null);
   }
-  async function openDoc(id: string, markId = '') {
-    setTextSearchJump(null);
-    setRenaming(null);
+  useEffect(()=>{
+    const changed=(event:Event)=>{const value=(event as CustomEvent<{id:string;part_of_speech:string|null;manual_part_of_speech:string|null}>).detail;
+      invalidateSuggestion();setNotice('收录词性已更新');
+      const patch=<T extends {id?:string;sense_id?:string}>(row:T):T=>(row.sense_id||row.id)===value.id?{...row,entry_part_of_speech:value.part_of_speech||'',pos_manual:value.manual_part_of_speech?1:0}:row;
+      setRead(data=>data&&{...data,marks:data.marks.map(patch)});setActiveMark(mark=>mark&&patch(mark));
+      setCandidate(data=>data&&{...data,notes:data.notes.map(patch),exact:data.exact.map(patch),reused:data.reused.map(patch)});
+      setDetail(data=>data&&{...data,senses:data.senses.map(patch),marks:data.marks.map(patch)});setLib(data=>({...data}));setConnectionRevision(v=>v+1);
+    };window.addEventListener('sense-pos-updated',changed);return()=>window.removeEventListener('sense-pos-updated',changed);
+  },[]);
+  useEffect(()=>{
+    const merged=(event:Event)=>{const value=(event as CustomEvent<{source:string;sources?:string[];target:string;meaning:string;group_id:string}>).detail;
+      resetSelection();
+      setRead(data=>data&&{...data,marks:data.marks.map(mark=>(value.sources||[value.source]).includes(mark.sense_id)||mark.sense_id===value.target?{...mark,sense_id:value.target,meaning:value.meaning,group_id:value.group_id}:mark)});
+      setDetail(null);setConnectionSense(current=>current&&(value.sources||[value.source]).includes(current)?value.target:current);
+      setConnectionRevision(v=>v+1);setNotice('词项已合并');void refresh().catch(error=>setError(String(error)));
+      if(read)void call<Read>('document',{id:read.document.id}).then(next=>setRead(current=>current?.document.id===next.document.id?next:current)).catch(error=>setError(String(error)));
+    };
+    window.addEventListener('sense-merged',merged);return()=>window.removeEventListener('sense-merged',merged);
+  },[read?.document.id]);
+  async function openDoc(id: string, markId = '', allowEditing = false) {
+    if(editing&&!allowEditing&&read?.document.id!==id)throw Error('请先保存或取消正文编辑，再切换文章');
+    if(read){
+      const area=readerFrame.current?.querySelector<HTMLElement>('.text-reading-area');
+      if(mode==='reader'&&area&&!editing){readerScroll.current=area.scrollTop;saveReaderPreference(`textReadingPosition:${read.document.id}`,String(area.scrollTop));}
+      tabNotes.current.set(read.document.id,activeMark?.id??'');
+    }
     const data = await call<Read>('document',{id});
+    setTextSearchJump(null);setRenaming(null);
+    setReadingTabs(tabs=>openReadingTab(tabs,{id,title:data.document.title}));
     const recent = {...recentDocuments,[id]:Date.now()};
     setRecentDocuments(recent);
     saveReaderPreference('textLibraryRecent',JSON.stringify(recent));
@@ -1234,8 +1274,19 @@ function App() {
       const saved = Number(readReaderPreference(`textReadingPosition:${id}`));
       readerScroll.current = Number.isFinite(saved) && saved>=0 ? saved : 0;
     }
+    readingAnchor.current=null;
     setEditing(false); setDeleteDocId(''); setRead(data); setFocus(markId); setMode('reader'); resetSelection();
+    if(!markId){const note=tabNotes.current.get(id);if(note)setActiveMark(data.marks.find(mark=>mark.id===note)??null);}
   }
+  async function closeReaderTab(id:string){
+    const next=closeReadingTab(readingTabs,read?.document.id??'',id);
+    if(read?.document.id===id){
+      if(next.active)await openDoc(next.active);
+      else{setRead(null);setFocus('');setTextSearchJump(null);resetSelection();readingAnchor.current=null;readerScroll.current=0;setMode('texts');}
+    }
+    setReadingTabs(next.tabs);tabNotes.current.delete(id);
+  }
+  useEffect(()=>{if(mode==='reader')readerFrame.current?.querySelector<HTMLElement>('.reader-tab.active')?.scrollIntoView({block:'nearest',inline:'nearest'});},[read?.document.id,mode]);
   function clearGroup() {
     setDeleteGroupId('');
     setDetail(null); setGroupFields(blank()); setSelectedSenses([]); setSelectedMarks([]);
@@ -1273,22 +1324,25 @@ function App() {
   }
   async function deleteDocument(id: string) {
     await call('document_delete',{id});
+    const next=closeReadingTab(readingTabs,read?.document.id??'',id);
+    setReadingTabs(next.tabs);tabNotes.current.delete(id);
     if (read?.document.id===id) {
-      setRead(null); setFocus(''); resetSelection();
+      if(next.active){await openDoc(next.active,'',true);if(mode!=='reader')setMode(mode);}
+      else{setRead(null);setFocus('');resetSelection();setMode('texts');}
     }
-    setMode('texts'); setDeleteDocId('');
+    setDeleteDocId('');
     await refresh();
     setNotice('文章已删除');
   }
   async function suggestSelection(chosen: Selection, request: number) {
     setSuggesting(true);
-    setAiNote('');
+    setAiNote('');setUsageSteps([]);
     try {
       const userLemma=(forceLemma ? lemma : manualLemma.current)?.trim() || '';
       const response = await call<Suggestion>('suggest',{...chosen,...savedAi,ungrouped_capture:true,...(userLemma ? {user_lemma:userLemma,force_lemma:forceLemma} : {})});
       if (selectionRequest.current !== request) return;
-      const s = response.suggestion;
-      manualLemma.current=null;setLemmaDecision(response.lemma_decision ?? null);
+      const s = response.suggestion;setUsageSteps(response.usage_steps ?? []);
+      manualLemma.current=userLemma || null;setLemmaDecision(response.lemma_decision ?? null);
       if (response.candidates) setCandidate(response.candidates);
       setLearning(s.learning);
       setLemma(s.lemma);setMeaning(s.meaning);setContextMeaning(s.context_meaning);setAttachSense(s.sense_id ?? '');setAttachGroup(s.group_id ?? '');
@@ -1302,12 +1356,13 @@ function App() {
         setNewFields({name:s.group_name ?? '',description:s.group_description || s.meaning,
           vocabulary:[...new Set(lines)].join('\n'),sil_code:s.sil_code});
       }
-      setAiNote((s.sense_id ? 'AI 建议复用已有义项 · 置信度 ' : 'AI 建议 · 置信度 ') + Math.round(s.confidence*100) + '%' +
+      setAiNote((s.sense_id ? 'AI 建议复用已有义项 · 置信度 ' : 'AI 建议新建义项 · 置信度 ') + Math.round(s.confidence*100) + '%' +
         (typeof response.usage?.total_tokens === 'number' ? ' · ' + response.usage.total_tokens + ' tokens' : '') +
+        (s.reuse_reason ? ' · ' + s.reuse_reason : '') +
         (s.group_reason ? ' · ' + s.group_reason : '') +
         (response.group_check_failed ? ' · 语义组补查未完成，请核对归组。' : '') +
         (response.lemma_check_failed ? ' · 词条补查未完成，可手动选择已有义项。' : '') +
-        (userLemma ? (s.lemma_reason ? ' · '+s.lemma_reason : s.lemma.trim().toLowerCase()!==userLemma.toLowerCase() ? ' · AI 返回的收录词条与手填不同，请核对。' : ' · 已参考手填收录词条。') : ''));
+        (userLemma ? (s.lemma_reason ? ' · '+s.lemma_reason : s.lemma.trim().toLowerCase()!==userLemma.toLowerCase() ? ' · AI 返回的收录词条与手填不同，请核对。' : ' · 已使用手填收录词条。') : ''));
     } catch (error) {
       if (selectionRequest.current === request) {
         setAiNote(error instanceof Error ? error.message : String(error));
@@ -1330,7 +1385,14 @@ function App() {
     return ()=>{active=false;window.clearTimeout(timer);};
   },[selection,lemma,suggesting,forceLemma]);
 
+  const [markChoices,setMarkChoices]=useState<Mark[]>([]);
+  function chooseMark(value:Mark|Mark[]) {
+    const choices=Array.isArray(value)?value:[value];
+    if(choices.length===1)openMarkNote(choices[0]);
+    else setMarkChoices(choices);
+  }
   function openMarkNote(mark: Mark) {
+    setMarkChoices([]);
     resetSelection();
     setActiveMark(mark);
     setNotesCollapsed(false);
@@ -1344,18 +1406,13 @@ function App() {
     autoAnalysis.current = automatic;
     manualLemma.current=null;setForceLemma(false);setLemmaDecision(null);
     setSuggesting(automatic);
-    setSelection(s); setActiveMark(null); setCandidate(null); setAiNote(''); setLearning(null);
+    setSelection(s); setActiveMark(null); setCandidate(null); setAiNote('');setUsageSteps([]); setLearning(null);
     setLemma(s.surface); setMeaning(''); setContextMeaning(''); setAttachGroup(''); setAttachSense(''); setNewFields(blank());
     void call<Candidates>('candidates',s).then(options=>{
       if (selectionRequest.current !== request) return;
       setCandidate(options);
-      if (options.reused.length === 1) {
-        setAttachSense(options.reused[0].id);setLemma(options.reused[0].lemma);
-        setAiNote('找到相同语境的既有义项，请核对后保存。');
-        setSuggesting(false);
-      } else if (automatic) {
-        void suggestSelection(s, request);
-      }
+      if (automatic) void suggestSelection(s, request);
+      else if (options.reused.length) setAiNote('找到相关已有义项；请核对词义与词性后选择复用，或填写新义项。');
     },()=>{
       if (selectionRequest.current !== request) return;
       setAiNote('无法读取词库候选，可以手动填写或重试 AI 建议。');
@@ -1368,6 +1425,13 @@ function App() {
   }
   const candidateSenses = [...new Map([...(candidate?.reused ?? []),...(candidate?.exact ?? [])].map(s => [s.id,s])).values()]
     .filter(sense=>!forceLemma || sense.lemma.trim().toLowerCase()===lemma.trim().toLowerCase());
+  function reusePosLabel(id:string) {
+    const stored=readLearning(candidate?.notes.find(note=>note.id===id)?.learning);
+    const pos=entryPosLabel(candidateSenses.find(sense=>sense.id===id)?.entry_part_of_speech)||entryPosLabel(stored?.entry_part_of_speech);
+    const target=entryPosLabel(learning?.entry_part_of_speech);
+    return pos ? ' · '+pos+(differentPos(target,pos)?'（词性不同）':'') : ' · 词性待核对';
+  }
+  const visibleCandidateNotes=(candidate?.notes??[]).filter(note=>!forceLemma || note.lemma.trim().toLowerCase()===lemma.trim().toLowerCase());
   const selectedSense = candidateSenses.find(sense=>sense.id===attachSense);
   const silDomains = useSilCatalog();
   const [silFilter,setSilFilter] = useState('');
@@ -1396,6 +1460,8 @@ function App() {
         })}/> : null;
   const activeLearning = readLearning(activeMark?.learning);
   return <div className={mode==='reader' && read ? 'app pdf-app' : 'app'}>
+    {markChoices.length>0 && <AnnotationPicker marks={markChoices} onChoose={openMarkNote} onClose={()=>setMarkChoices([])}/>}
+
     <header className="top"><div className="brand"><img src="./icon.png" alt=""/> Semantic Reader</div>
       <nav aria-label="工作区">
         <button aria-current={mode==='texts' ? 'page' : undefined} className={mode==='texts'?'current':''}
@@ -1407,6 +1473,7 @@ function App() {
             else setMode('reader');
           }}>阅读器</button>
         <button aria-current={mode==='library' || mode==='wordlists' ? 'page' : undefined} className={mode==='library' || mode==='wordlists'?'current':''} onClick={() => setMode('library')}>语义库</button>
+        <button aria-current={mode==='review'?'page':undefined} className={mode==='review'?'current':''} onClick={()=>setMode('review')}>复习</button>
         <button aria-current={mode==='graph' ? 'page' : undefined} className={mode==='graph'?'current':''} onClick={()=>setMode('graph')}>关系图</button>
         <button aria-current={mode==='settings' ? 'page' : undefined} className={mode==='settings'?'current':''} onClick={() => setMode('settings')}>设置</button>
         <button aria-current={mode==='help' ? 'page' : undefined} className={mode==='help'?'current':''}
@@ -1418,6 +1485,7 @@ function App() {
     </header>
     {connectionSense && <ConnectionsDialog id={connectionSense} revision={connectionRevision} ai={aiConfigured ? savedAi : undefined} busy={busy} onChanged={connectionChanged} openSense={setConnectionSense}
       viewGraph={id=>{setConnectionSense(null);showGraph(id);}} close={()=>setConnectionSense(null)} openDocument={(id,mark)=>void task(()=>openDoc(id,mark))}
+      renderLearning={sense=><SenseOrigins id={sense.id} initial={originsFrom(sense)} ai={aiConfigured ? savedAi : undefined}/>}
       renderGloss={sense=><SenseGlossEditor sense={sense} ai={aiConfigured ? savedAi : undefined} busy={busy} onSave={updateSenseMeaning}/>}/>}
     <div className="status" aria-live="polite">{error ? <span className="error" role="alert">{error}</span> : busy ? '处理中…' : notice}</div>
     <div className={mode==='reader'
@@ -1485,6 +1553,17 @@ function App() {
         <main className="page">
           {read ? <>
             <div className="reader-heading">
+            <div className="reader-tabs" role="tablist" aria-label="已打开的文章" onKeyDown={event=>{
+              if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
+              event.preventDefault();event.stopPropagation();if(busy||editing)return;
+              const index=readingTabs.findIndex(tab=>tab.id===read.document.id);
+              const target=event.key==='Home'?0:event.key==='End'?readingTabs.length-1:(index+(event.key==='ArrowRight'?1:-1)+readingTabs.length)%readingTabs.length;
+              if(readingTabs[target]?.id!==read.document.id)void task(async()=>{await openDoc(readingTabs[target].id);requestAnimationFrame(()=>readerFrame.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus());});
+            }}>{readingTabs.map(tab=><div className={'reader-tab'+(tab.id===read.document.id?' active':'')} key={tab.id}>
+              <button type="button" role="tab" aria-selected={tab.id===read.document.id} title={tab.title} disabled={busy||editing}
+                onClick={()=>{if(tab.id!==read.document.id)void task(()=>openDoc(tab.id));}}>{tab.title.replace(/\.(md|markdown|txt|pdf|epub)$/i,'')}</button>
+              <button type="button" className="reader-tab-close" aria-label={'关闭标签 '+tab.title} title="关闭标签（保留文章）" disabled={busy||editing} onClick={()=>void task(()=>closeReaderTab(tab.id))}>×</button>
+            </div>)}</div>
             <div className="reader-title-bar">
               <button type="button" onClick={()=>setMode('texts')}>‹ 文本库</button>
               {!editing && <button type="button" aria-expanded={navigation.open}
@@ -1550,10 +1629,10 @@ function App() {
             </div>
             {read.document.pdf ? <PdfReader key={read.document.id} id={read.document.id} marks={read.marks}
               focused={focus} searchJump={textSearchJump} selection={selection} visible={mode==='reader'} toolbar={mode==='reader' ? readerToolbar : null} navigation={navigation} onSelect={capture} onClearSelection={resetSelection}
-              onMark={openMarkNote}/> :
+              onMark={chooseMark}/> :
             read.document.epub && read.document.web_layout ? (mode==='reader' && <EpubReader key={read.document.id} id={read.document.id}
               content={read.document.content} layout={read.document.web_layout} marks={read.marks} focused={focus} searchJump={textSearchJump}
-              visible={mode==='reader'} toolbar={mode==='reader' ? readerToolbar : null} navigation={navigation} onSelect={capture} onMark={openMarkNote}/>) :
+              visible={mode==='reader'} toolbar={mode==='reader' ? readerToolbar : null} navigation={navigation} onSelect={capture} onMark={chooseMark}/>) :
             <Reader key={read.document.id + (editing ? ':edit' : '')} data={read} visible={mode==='reader'}
               focused={focus} searchJump={textSearchJump} editing={editing} busy={busy} toolbar={mode==='reader' ? readerToolbar : null} navigation={navigation} readingAnchor={readingAnchor} notesCollapsed={notesCollapsed} scrollPosition={readerScroll} cancel={()=>setEditing(false)}
               beginEdit={()=>{resetSelection();setFocus('');setDeleteDocId('');setEditing(true);}}
@@ -1564,7 +1643,7 @@ function App() {
                 if (detail) clearGroup();
                 setNotice(removed ? `正文已保存，移除了 ${removed} 条原文标注` : '正文已保存');
               })}
-              onSelect={capture} onMark={openMarkNote}/>}
+              onSelect={capture} onMark={chooseMark}/>}
           </> : <div className="welcome"><p className="eyebrow">YOUR READING ROOM</p><h1>从一篇文章开始</h1>
             <p>在原文中选中词或短语，保存它在这个语境中的含义。以后点击标注即可回到语义组。</p>
             <button className="primary" onClick={()=>void task(importFile)}>导入第一篇文章</button></div>}
@@ -1589,7 +1668,7 @@ function App() {
               <h3>通用释义{activeMark.lemma && activeMark.lemma.trim().toLowerCase()!==activeMark.surface.trim().toLowerCase() &&
                 <> <small>收录词条 · <b lang={currentLanguage().code}>{activeMark.lemma}</b></small></>}</h3>
               <p>{activeMark.meaning}</p>
-              <SenseGlossEditor key={activeMark.sense_id} sense={{id:activeMark.sense_id,lemma:activeMark.lemma,meaning:activeMark.meaning,group_id:activeMark.group_id}}
+              <SenseGlossEditor key={activeMark.sense_id} sense={{id:activeMark.sense_id,lemma:activeMark.lemma,meaning:activeMark.meaning,group_id:activeMark.group_id,entry_part_of_speech:activeMark.entry_part_of_speech,pos_manual:activeMark.pos_manual}}
                 ai={aiConfigured ? savedAi : undefined} busy={busy} onSave={updateSenseMeaning}/>
             </section>
             <ConnectionsPanel key={'connections:'+activeMark.sense_id} preferredContextId={activeMark.id} sense={{id:activeMark.sense_id,group_id:activeMark.group_id,lemma:activeMark.lemma,meaning:activeMark.meaning}}
@@ -1607,7 +1686,8 @@ function App() {
               setNotice(deletedSense ? '已删除最后一处标注及其义项' : '已删除此处标注');
             })}/>
 
-            {activeLearning && markSuggestion?.id !== activeMark.id && <LearningPanel hidePos hideIpa learning={activeLearning} word={activeMark.lemma || activeMark.surface}/>}
+            <SenseOrigins id={activeMark.sense_id} initial={originsFrom(activeMark)} ai={aiConfigured ? savedAi : undefined}/>
+            {activeLearning && markSuggestion?.id !== activeMark.id && <LearningPanel hidePos hideIpa hideOrigins learning={activeLearning} word={activeMark.lemma || activeMark.surface}/>}
             {(!activeLearning?.part_of_speech || !activeLearning.usage_note || (activeLearning.etymology === undefined && activeLearning.mnemonic === undefined)) && markSuggestion?.id !== activeMark.id && <p>
               <button disabled={busy || !aiConfigured} onClick={()=>void task(async()=>{
                 const result = await call<Suggestion>('suggest',{
@@ -1626,7 +1706,7 @@ function App() {
               })}>补充学习笔记</button>
             </p>}
             {markSuggestion?.id === activeMark.id && <>
-              <LearningPanel hidePos hideIpa learning={markSuggestion.learning} word={activeMark.lemma || activeMark.surface}/>
+              <LearningPanel hidePos hideIpa hideOrigins learning={markSuggestion.learning} word={activeMark.lemma || activeMark.surface}/>
               <button disabled={busy} onClick={()=>void task(async()=>{
                 const updated = {...activeMark,learning:JSON.stringify(markSuggestion.learning)};
                 await call('learning_save',{id:activeMark.id,learning:markSuggestion.learning});
@@ -1638,30 +1718,33 @@ function App() {
             <WordHeading surface={selection.surface} pos={learning?.part_of_speech}/>
             <PronunciationPanel id={pronunciationLibrary} word={selection.surface}
               pos={learning?.part_of_speech} context={candidate?.context} ai={aiConfigured && autoIpa ? savedAi : undefined}/>
-            {candidate?.notes.length ? <section className="saved-notes">
-              <h3>词库笔记</h3>
-              {candidate.notes.length > 1 && <p className="muted">找到多个义项，请按当前语境查看。</p>}
-              {candidate.notes.filter(note=>!forceLemma || note.lemma.trim().toLowerCase()===lemma.trim().toLowerCase()).map(note=><div className="saved-note" key={note.id}>
+            {visibleCandidateNotes.length ? <section className="saved-notes">
+              <h3>相关已有义项（供参考）</h3>
+              <p className="muted">列在这里不表示推荐复用。AI 会另行判断词义和收录词性；不同词性的义项默认分开收录。</p>
+              {visibleCandidateNotes.map(note=><div className="saved-note" key={note.id}>
                 <b>{note.lemma}</b><p>{note.meaning}</p>
-                {note.learning && <LearningPanel hideIpa learning={readLearning(note.learning)!} word={note.lemma}/>}
+                {differentPos(learning?.entry_part_of_speech,note.entry_part_of_speech||readLearning(note.learning)?.entry_part_of_speech)&&<p className="muted">词性不同，仅供参考：当前收录词性为{entryPosLabel(learning?.entry_part_of_speech)}，已有义项为{entryPosLabel(note.entry_part_of_speech||readLearning(note.learning)?.entry_part_of_speech)}。</p>}
+                <SensePosEditor id={note.id} initial={note.entry_part_of_speech} manual={note.pos_manual} busy={busy}/>
+                <SenseOrigins id={note.id} initial={originsFrom(note)} ai={aiConfigured ? savedAi : undefined}/>
+                {note.learning && <LearningPanel hideIpa hideOrigins learning={readLearning(note.learning)!} word={note.lemma}/>}
                 <div className="row">
                   <button className="quiet" disabled={busy} onClick={()=>openLibrarySense(note.lemma)}>在语义库查看 →</button>
-                  <button disabled={busy || suggesting} onClick={()=>{setAttachSense(note.id);setLemma(note.lemma);manualLemma.current=null;setLearning(null);}}>复用此义项</button>
+                  <button disabled={busy || suggesting} onClick={()=>{setAttachSense(note.id);setLemma(note.lemma);manualLemma.current=null;setLearning(null);}}>{differentPos(learning?.entry_part_of_speech,note.entry_part_of_speech||readLearning(note.learning)?.entry_part_of_speech)?'仍要手动复用':'手动选择此义项'}</button>
                 </div>
               </div>)}
             </section> : null}
             {candidate && <blockquote>{candidate.context}</blockquote>}
             <label>收录词条<input value={lemma} disabled={busy || suggesting} maxLength={240} onChange={e=>{
-              manualLemma.current=e.target.value;setLemma(e.target.value);setAttachSense('');setLemmaDecision(null);
+              manualLemma.current=e.target.value;setForceLemma(Boolean(e.target.value.trim()));setLemma(e.target.value);setAttachSense('');setLemmaDecision(null);
             }}/></label>
             <label className="check"><input type="checkbox" checked={forceLemma} disabled={busy || suggesting || !lemma.trim()} onChange={e=>{
-              setForceLemma(e.target.checked);manualLemma.current=lemma;setAttachSense('');
+              setForceLemma(e.target.checked);manualLemma.current=e.target.checked ? lemma : null;setAttachSense('');
             }}/>固定此收录词条（AI 不能改写，通用释义也按此词条生成）</label>
             <button disabled={busy || suggesting || !aiConfigured} onClick={()=>void suggestSelection(selection, ++selectionRequest.current)}>
               {suggesting ? '正在请求 AI 建议…' : forceLemma ? '按固定收录词条请求 AI 建议' : manualLemma.current?.trim() ? '按手填收录词条请求 AI 建议' : '请求 AI 建议'}
             </button>
-            <p className="muted">可填写对应的形容词、名词等词族成员。通用释义解释收录词条；本句释义与发音仍对应高亮原文。</p>
-            {manualLemma.current?.trim() && <p className="muted">本次将参考手填收录词条：{manualLemma.current.trim()}</p>}
+            <p className="muted">可填写动词原形或对应的形容词、名词等词族成员，手填后自动固定。通用释义解释收录词条；本句释义与发音仍对应高亮原文。</p>
+            {manualLemma.current?.trim() && <p className="muted">本次使用手填收录词条：{manualLemma.current.trim()}</p>}
             {!aiConfigured ? <p className="muted">可在设置中配置 AI，或直接手动收录。</p> : null}
             {lemmaDecision && <section className="lemma-decision" role="status">
               <p><b>{lemmaDecision.forced ? '收录词条已固定' : lemmaDecision.accepted ? '已采用手填收录词条' : '未采用手填收录词条'}</b></p>
@@ -1673,9 +1756,11 @@ function App() {
               }}>强制使用「{lemmaDecision.requested}」</button>}
             </section>}
             {aiNote && <p className="muted" role="status">{aiNote}</p>}
-            {learning && <LearningPanel hidePos hideIpa learning={learning} word={selection.surface}/>}
+            {usageSteps.length>0 && <details className="muted"><summary>用量明细 · {usageSteps.length} 个步骤</summary><ul>{usageSteps.map((step,index)=><li key={index}>{step.stage} · {typeof step.total_tokens==='number' ? step.total_tokens.toLocaleString()+' tokens' : '用量未报告'}</li>)}</ul></details>}
+            {learning && <LearningPanel hidePos hideIpa hideOrigins={Boolean(attachSense)} learning={learning} word={selection.surface}/>}
             <form onSubmit={e=>submit(e,async ()=>{
-              const savedLearning = learning ?? readLearning(candidate?.notes.find(note=>note.id===attachSense)?.learning);
+              const existingLearning=readLearning(candidate?.notes.find(note=>note.id===attachSense)?.learning);
+              const savedLearning = learning ? {...learning,...(attachSense ? {entry_part_of_speech:entryPosLabel(selectedSense?.entry_part_of_speech)||entryPosLabel(existingLearning?.entry_part_of_speech) || null} : {})} : existingLearning;
               const markId = await call<string>('annotate',{...selection,lemma,meaning,context_meaning:contextMeaning,learning:savedLearning,
                 sense_id:attachSense || null,group_id:attachGroup || null,
                 ...(forceLemma ? {force_lemma:true,user_lemma:lemma.trim()} : {}),ungrouped_capture:true});
@@ -1690,20 +1775,21 @@ function App() {
               setNotice('标注已保存');
             })}>
               <fieldset className="annotation-fields" disabled={suggesting}>
-              {candidateSenses.length > 0 && <label>复用既有义项<select value={attachSense} onChange={e=>{setAttachSense(e.target.value);const chosen=candidateSenses.find(sense=>sense.id===e.target.value);if(chosen){setLemma(chosen.lemma);manualLemma.current=null;}}}>
+              {candidateSenses.length > 0 && <label>相关已有义项（可手动复用）<select value={attachSense} onChange={e=>{setAttachSense(e.target.value);const chosen=candidateSenses.find(sense=>sense.id===e.target.value);if(chosen){setLemma(chosen.lemma);manualLemma.current=null;}}}>
                 <option value="">填写新义项</option>
-                {candidateSenses.map(s=><option key={s.id} value={s.id}>{s.lemma} · {s.meaning}</option>)}
+                {candidateSenses.map(s=><option key={s.id} value={s.id}>{s.lemma} · {s.meaning}{reusePosLabel(s.id)}</option>)}
               </select></label>}
               <label>本句释义<textarea value={contextMeaning} maxLength={1200}
                 placeholder="可留空，沿用通用释义" onChange={e=>setContextMeaning(e.target.value)}/></label>
               {selectedSense && <section className="word-meaning">
+                {!visibleCandidateNotes.some(note=>note.id===selectedSense.id) && <SenseOrigins id={selectedSense.id} initial={originsFrom(selectedSense)} ai={aiConfigured ? savedAi : undefined}/>}
                 <h3>通用释义{selectedSense.lemma.trim().toLowerCase()!==selection.surface.trim().toLowerCase() &&
                   <> <small>收录词条 · <b lang={currentLanguage().code}>{selectedSense.lemma}</b></small></>}</h3>
                 <p>{selectedSense.meaning}</p>
-                <SenseGlossEditor key={selectedSense.id} sense={selectedSense} ai={aiConfigured ? savedAi : undefined} busy={busy} onSave={updateSenseMeaning}/>
+                <SenseGlossEditor hidePos={visibleCandidateNotes.some(note=>note.id===selectedSense.id)} key={selectedSense.id} sense={selectedSense} ai={aiConfigured ? savedAi : undefined} busy={busy} onSave={updateSenseMeaning}/>
                 <ConnectionsPanel sense={selectedSense} readingSelection={selection} ai={aiConfigured ? savedAi : undefined} busy={busy} revision={connectionRevision} onChanged={connectionChanged} openSense={setConnectionSense} viewGraph={showGraph}/>
               </section>}
-              {!attachSense && learning?.entry_part_of_speech && <p className="muted">收录词条词性 · {learning.entry_part_of_speech}</p>}
+              {!attachSense && learning?.entry_part_of_speech && <p className="muted">收录词条词性 · {entryPosLabel(learning.entry_part_of_speech)}</p>}
               {!attachSense && <>
 
                 <label><span>通用释义{lemma.trim() && lemma.trim().toLowerCase()!==selection.surface.trim().toLowerCase() &&
@@ -1747,6 +1833,7 @@ function App() {
       {mode==='wordlists' && <WordlistsPage viewGraph={showGraph} onBack={()=>setMode('library')} revision={connectionRevision} ai={aiConfigured ? savedAi : undefined} busy={busy} onChanged={connectionChanged} openSense={setConnectionSense}
         renderGloss={sense=><SenseGlossEditor sense={sense} ai={aiConfigured ? savedAi : undefined} busy={busy} onSave={updateSenseMeaning}/>}/>}
       <div className="graph-view" hidden={mode!=='graph'}><WordGraph visible={mode==='graph'} start={graphStart} revision={connectionRevision} openSense={setConnectionSense}/></div>
+      {mode==='review' && <ReviewPage ai={aiConfigured?savedAi:undefined}/>}
       {mode==='help' && <HelpPage/>}
 
       {mode==='settings' && <main className="page manage">
@@ -1787,6 +1874,10 @@ function App() {
         }} autoIpa={autoIpa} setAutoIpa={enabled=>{
           setAutoIpa(enabled);localStorage.setItem('autoDictionaryLemma',enabled?'on':'off');
         }}/> : <section><h2>音标</h2><p>AI 音标与朗读独立，音标加载失败也可以播放发音。</p><label className="check"><input type="checkbox" checked={autoIpa} onChange={event=>{setAutoIpa(event.target.checked);localStorage.setItem('autoDictionaryLemma',event.target.checked?'on':'off');}}/>缺少音标时允许 AI 补充</label></section>}
+        <PosRepairSettings busy={busy} ai={aiConfigured?savedAi:undefined} task={task} changed={async()=>{
+          if(read)setRead(await call<Read>('document',{id:read.document.id}));
+          resetSelection();clearGroup();await refresh();connectionChanged();
+        }}/>
         <LibraryGlossOrganizer busy={busy} configured={aiConfigured}
           scan={(resume,receive,stopped)=>void task(async()=>{
             if (!resume) setSnapshots(await call<Snapshot[]>('snapshot_create'));
@@ -1851,7 +1942,7 @@ function App() {
               <button className="delete-document" disabled={busy} onClick={()=>void task(async()=>{
                 await call('snapshot_restore',{id:selectedSnapshot.id});
                 setConfirmSnapshot(null);setSnapshotId('');setBackupPreview(null);
-                setRead(null);setFocus('');setEditing(false);readerScroll.current=0;resetSelection();clearGroup();
+                setRead(null);setReadingTabs([]);tabNotes.current.clear();setFocus('');setEditing(false);readerScroll.current=0;resetSelection();clearGroup();
                 setSilFilter('');setBulkGroups([]);
                 await refresh();
                 setSnapshots(await call<Snapshot[]>('snapshot_list'));
@@ -1883,7 +1974,7 @@ function App() {
             });
           }}/>
           <button disabled={busy} onClick={()=>void task(async()=>{
-            if (await restoreBackupFile()) {await refresh();setNotice('词汇库已恢复');}
+            if (await restoreBackupFile()) {setReadingTabs([]);tabNotes.current.clear();setRead(null);setFocus('');resetSelection();await refresh();setNotice('词汇库已恢复');}
           })}>从 JSON 恢复各语言空间</button>
           {read && <button disabled={busy} onClick={()=>void task(async()=>{if(await exportFile(read.document.id)) setNotice('已导出原文');})}>导出当前原文</button>}
           {backupPreview && <BackupPreview key={backupPreview.name} {...backupPreview} close={()=>setBackupPreview(null)}/>}
@@ -1917,7 +2008,7 @@ function parseBackupPreview(value:unknown):BackupPreviewData {
     expressions:['id','lemma'],senses:['id','group_id','expression_id','meaning'],
     occurrences:['id','document_id','sense_id','surface','context']
   };
-  if (!data || typeof data.version!=='number' || ![1,2,3,4,5,6,7,8,9,10,11].includes(data.version) ||
+  if (!data || typeof data.version!=='number' || ![1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16].includes(data.version) ||
       !Object.entries(tables).every(([table,columns])=>{
         const rows = data[table];
         return Array.isArray(rows) && rows.every(row=>row && columns.every(key=>typeof row[key]==='string'));
@@ -1995,13 +2086,26 @@ function HelpPage() {
     </section>
 
     <section>
+      <h2>阅读器标签页</h2>
+      <p>打开文章会加入阅读器的标签栏。从词项的原文链接跳到另一篇文章时会打开新标签，当前文章保留；同一篇文章会复用已有标签。点击标签可切回，文本滚动位置、PDF 页码和 EPUB 阅读位置会恢复。点击标签后的 × 只关闭标签，不会删除文章。编辑正文时请先保存或取消，再切换标签。</p>
+    </section>
+
+    <section>
       <h2>2. 查词和收录</h2>
       <ol>
         <li>双击新词。配置 AI 后，右栏会自动请求语境释义、学习笔记和语义组建议。拖选短语后，可以点「请求 AI 建议」。</li>
         <li>核对收录词条、释义和归组。同一意思可复用已有义项，只新增原文标注。不同意思可选「填写新义项」。</li>
         <li>点「确认收录」。以后点击原文里的标注，就能打开已保存的笔记。</li>
       </ol>
-      <p>「词源与速记」是 AI 生成的学习提示，旧笔记可点「补充学习笔记」。匹配到已有组时，右栏会列出同组已收录词项。点「比较用法」，可用 AI 比较最多 12 个词项的侧重点、语气和搭配。</p>
+      <p>可以在义项旁点击「设置词性／修改词性」手动指定收录词性。手动设置按义项保存，优先用于复用和关联判断；原文语境词性保留，自动修复和 AI 补全不会覆盖手动设置。「词源与速记」是 AI 生成的学习提示，旧笔记可点「补充学习笔记」。匹配到已有组时，右栏会列出同组已收录词项。点「比较用法」，可用 AI 比较最多 12 个词项的侧重点、语气和搭配。</p>
+    </section>
+
+    <section>
+      <h2>填空复习</h2>
+      <p>在语义库展开义项，点击「加入填空复习」，再打开顶部「复习」。也可在「管理复习义项」批量加入当前语言的全部义项、暂停或查看记录。</p>
+      <p>根据原文填入缺失的词或短语。原词答对直接通过；不同答案交由 AI 判断语法、搭配和原意，合适的替代表达也能通过。使用提示、查看答案和没有想起原词会单独记录。AI 请求失败可重试，不会算答错；判断有误时可以手动修正。</p>
+      <p>复习页的「自动加入复习」默认开启，至少有 3 处原文链接的义项会自动加入。门槛可调整，修改前可查看符合条件的数量；手动暂停的义项不会被自动启用，关闭开关或提高门槛也会保留已有复习记录。设置按学习语言分别保存。</p>
+      <p>每个义项共用一份复习进度，轮换原文语境。先复习到期内容，每天新学数量可以在复习页调整，默认 10 个，设为 0 可只复习到期内容。原文截断处显示 […]，并保留完整单词。显示答案后会自动朗读一次原文答案，也可点击「朗读答案」重播。英语优先使用词典录音或音标，缺少时请求 AI 音标，再由 Kokoro 合成；其他语言沿用本地声音。题目出现后会在后台准备并缓存答案发音，显示答案后播放；切题或离开复习页会停止朗读。第一版使用 FSRS 默认参数，目标保持率 90%；遗忘后约 10 分钟再练，长期间隔按作答历史计算。退出后可继续，记录随词库备份保存。</p>
     </section>
 
     <section>
