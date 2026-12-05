@@ -126,7 +126,7 @@ mod tests {
         )
         .unwrap();
         let backup = store::backup_data(&db).unwrap();
-        assert_eq!(backup["version"], 16);
+        assert_eq!(backup["version"], 18);
         let other = Db::open(std::path::Path::new(":memory:")).unwrap();
         store::init(&other).unwrap();
         store::run(&other, "restore", &backup).unwrap();

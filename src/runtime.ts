@@ -37,7 +37,11 @@ export async function readKokoro(variant:KokoroVariant,asset:number,size:number)
 }
 
 export const listenForFileDrop = (receive:(paths:string[])=>void) =>
-  tauri.event.listen<{paths:string[]}>('tauri://drag-drop', event=>receive(event.payload.paths));
+  tauri.event.listen<{paths:string[];position?:{x:number;y:number}}>('tauri://drag-drop', event=>{
+    const pos=event.payload.position;const target=pos?document.elementFromPoint(pos.x/window.devicePixelRatio,pos.y/window.devicePixelRatio)?.closest('[data-note-image-drop]'):null;
+    if(target){target.dispatchEvent(new CustomEvent('note-image-drop',{detail:event.payload.paths}));return;}
+    receive(event.payload.paths);
+  });
 export const importDroppedFiles = (paths:string[]) =>
   tauri.core.invoke<{imported:number;errors:string[]}>('import_dropped_files',{paths,language:currentLanguage().code});
 

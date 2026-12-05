@@ -1,3 +1,4 @@
+import {SenseNotes} from './sense-notes.js';
 import type {SensePosFields} from './sense-pos.js';
 import type {OriginsFields} from './origins-data.js';
 import {React,ReactDOM,call} from './runtime.js';
@@ -297,7 +298,7 @@ export function WordlistsPage({renderGloss,onBack,...shared}:Shared & {renderGlo
         <p>{members.length} 个义项</p>
         {removing.length>0 && <button type="button" disabled={disabled} onClick={()=>void mutate(async()=>{await call('wordlist_membership',{wordlist_id:active.id,sense_ids:removing,remove:true});setRemoving([]);})}>从词单移除 {removing.length} 个义项</button>}
         <ul className="wordlist-senses">{members.map(sense=><li key={sense.id}><label className="check"><input type="checkbox" checked={removing.includes(sense.id)} disabled={disabled} onChange={event=>setRemoving(previous=>event.target.checked?[...previous,sense.id]:previous.filter(id=>id!==sense.id))}/>选择 {sense.lemma}</label>
-          <details><summary><b>{sense.lemma}</b> · {sense.meaning}</summary>{renderGloss(sense)}<button type="button" className="quiet" onClick={()=>shared.openSense(sense.id)}>查看义项与原文 ↗</button><ConnectionsPanel sense={sense} {...shared}/></details>
+          <details><summary><b>{sense.lemma}</b> · {sense.meaning}</summary>{renderGloss(sense)}<SenseNotes id={sense.id}/><button type="button" className="quiet" onClick={()=>shared.openSense(sense.id)}>查看义项与原文 ↗</button><ConnectionsPanel sense={sense} {...shared}/></details>
         </li>)}</ul>
       </> : <p>创建或选择一个词单，开始加入已收录义项。</p>}</div></div>{error && <p role="alert">{error}</p>}
   </main>;

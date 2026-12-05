@@ -85,7 +85,8 @@ fn init_schema(db: &Db, seed: bool) -> Result<()> {
     crate::connections::init(db)?;
     crate::sense_origins::init(db)?;
     crate::review::init(db)?;
-    crate::sense_pos::init(db)
+    crate::sense_pos::init(db)?;
+    crate::sense_notes::init(db)
 }
 
 fn migrate_context_meaning(db: &Db) -> Result<()> {
@@ -1221,6 +1222,26 @@ pub fn gloss_batch(db: &Db, p: &V) -> Result<V> {
     Ok(json!({"rows":rows,"next":next}))
 }
 
+pub fn context_gloss_input(db:&Db,p:&V)->Result<V>{
+    if p["id"].is_string(){
+        let key=id(p,"id")?;
+        let row=db.one("SELECT o.id,o.document_id,o.sense_id,o.surface,o.context,o.context_meaning,o.learning,e.lemma,s.meaning AS general_meaning FROM occurrences o JOIN senses s ON s.id=o.sense_id JOIN expressions e ON e.id=s.expression_id WHERE o.id=?1",&[key])?;
+        let learning=row["learning"].as_str().and_then(|text|serde_json::from_str::<V>(text).ok()).unwrap_or(V::Null);
+        return Ok(json!({"snapshot":row,"input":{"selected_text":row["surface"],"original_context":row["context"],"entry":row["lemma"],"general_meaning":row["general_meaning"],"previous_context_meaning":row["context_meaning"],"context_part_of_speech":learning["part_of_speech"]}}));
+    }
+    let (_,_,_,surface,context)=selection(db,p)?;
+    Ok(json!({"snapshot":null,"input":{"selected_text":surface,"original_context":context,"entry":field(p,"lemma",240,false)?,"general_meaning":field(p,"meaning",1200,false)?}}))
+}
+fn save_context_gloss(db:&Db,p:&V)->Result<V>{
+    let key=id(p,"id")?;
+    let current=context_gloss_input(db,p)?;
+    if p["snapshot"].is_null()||current["snapshot"]!=p["snapshot"]{return Err("这处标注已发生变化，请重新打开本句释义后保存".into());}
+    let meaning=field(p,"meaning",1200,false)?;
+    let value=json!((!meaning.is_empty()).then_some(meaning));
+    db.write("UPDATE occurrences SET context_meaning=?1 WHERE id=?2",&[value.clone(),key.clone()])?;
+    Ok(json!({"id":key,"context_meaning":value}))
+}
+
 pub fn sense_gloss_input(db:&Db,p:&V) -> Result<V> {
     let key=id(p,"id")?;
     let sense=db.one(&format!("{SENSES} WHERE s.id=?1"),&[key.clone()])?;
@@ -1385,7 +1406,7 @@ fn regroup(db: &Db, op: &str, p: &V) -> Result<V> {
     }
     let mut undo = json!({"source":source,"target":target,"operation":op,
         "source_group":group(db,&source)?,"source_vocab":vocabulary(db,&source)?,
-        "target_vocab":vocabulary(db,&target)?,"connections":crate::connections::snapshot(db)?,"senses":[],"occurrences":[],"created_senses":[]});
+        "target_vocab":vocabulary(db,&target)?,"shared_notes":crate::sense_notes::snapshot(db)?,"connections":crate::connections::snapshot(db)?,"senses":[],"occurrences":[],"created_senses":[]});
     if op == "reclassify" {
         let old = id(p, "sense_id")?;
         let meaning = json!(field(p, "meaning", 1200, true)?);
@@ -1484,6 +1505,7 @@ fn regroup(db: &Db, op: &str, p: &V) -> Result<V> {
     }
     reindex(db, &source)?;
     reindex(db, &target)?;
+    undo["notes_after"]=crate::sense_notes::snapshot(db)?;
     db.write(
         "INSERT INTO operation_history(payload) VALUES(?1)",
         &[json!(undo.to_string())],
@@ -1499,6 +1521,8 @@ fn undo(db: &Db) -> Result<V> {
     let u: V =
         serde_json::from_str(entry["payload"].as_str().unwrap()).map_err(|e| e.to_string())?;
     if u["operation"]=="entry_pos_repair" {crate::pos_repair::undo_entry(db,&entry)?;return Ok(V::Null);}
+    let notes=crate::sense_notes::snapshot(db)?;
+    if (!u["notes_after"].is_null()&&notes!=u["notes_after"]) || (u["notes_after"].is_null()&&!notes["shared_notes"].as_array().unwrap().is_empty()){return Err("共享笔记已发生变化，不能撤销此操作，以免覆盖新笔记".into());}
     let source = &u["source"];
     let target = &u["target"];
     if u["operation"] == "merge" {
@@ -1563,6 +1587,7 @@ fn undo(db: &Db) -> Result<V> {
         db.write("DELETE FROM semantic_groups WHERE id=?1", &[target.clone()])?;
     }
     if !u["connections"].is_null(){crate::connections::restore_snapshot(db,&u["connections"])?;}
+    if !u["shared_notes"].is_null(){crate::sense_notes::restore_snapshot(db,&u["shared_notes"])?;}
     reindex(db, source)?;
     reindex(db, target)?;
     db.write(
@@ -1613,6 +1638,9 @@ const BACKUP_TABLES: &[(&str, &[&str])] = &[
     ("senses", &["id", "expression_id", "group_id", "meaning"]),
     ("sense_origins", &["sense_id","etymology","mnemonic","user_edited"]),
     ("sense_pos", &["sense_id","part_of_speech"]),
+    ("shared_notes", &["id","body","revision","created_at","updated_at"]),
+    ("shared_note_members", &["note_id","sense_id"]),
+    ("shared_note_images", &["id","note_id","mime","data"]),
     ("sense_sil", &["sense_id", "code"]),
     ("custom_wordlists", &["id","name","normalized","description"]),
     ("wordlist_members", &["wordlist_id","sense_id"]),
@@ -1639,7 +1667,7 @@ const BACKUP_TABLES: &[(&str, &[&str])] = &[
 ];
 
 pub fn backup_data(db: &Db) -> Result<V> {
-    let mut data = json!({"version":16,"language":crate::languages::current(db)?});
+    let mut data = json!({"version":18,"language":crate::languages::current(db)?});
     for &(table, _) in BACKUP_TABLES {
         data[table] = json!(db.query(&format!("SELECT * FROM {table}"), &[])?);
     }
@@ -1667,7 +1695,7 @@ fn restore(db: &Db, p: &V) -> Result<V> {
     if p["language"].as_str().unwrap_or("en") != crate::languages::current(db)? {
         return Err("备份语言与当前学习空间不一致".into());
     }
-    if !matches!(p["version"].as_u64(), Some(1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16)) {
+    if !matches!(p["version"].as_u64(), Some(1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18)) {
         return Err("JSON 导出版本不兼容".into());
     }
     let defaults = db.query("SELECT pristine FROM tag_defaults WHERE id=1", &[])?;
@@ -1693,6 +1721,8 @@ fn restore(db: &Db, p: &V) -> Result<V> {
         }
         if table=="review_settings" && p["version"].as_u64().unwrap_or(0)<14 {continue;}
         if table.starts_with("review_") && p["version"].as_u64().unwrap_or(0)<13 {continue;}
+        if table=="shared_note_images" && p["version"].as_u64().unwrap_or(0)<18 {continue;}
+        if table.starts_with("shared_note") && p["version"].as_u64().unwrap_or(0)<17 {continue;}
         if table=="sense_pos" && p["version"].as_u64().unwrap_or(0)<16 {continue;}
         if table=="sense_origins" && p["version"].as_u64().unwrap_or(0)<12 {continue;}
         if table=="relation_order" && p["version"].as_u64().unwrap_or(0)<11 {continue;}
@@ -1722,6 +1752,8 @@ fn restore(db: &Db, p: &V) -> Result<V> {
                             .map(|n| json!(n))
                             .ok_or_else(|| format!("{col} 无效"));
                     }
+                    if table=="shared_note_images" && matches!(col,"mime"|"data") {let(mime,data)=crate::sense_notes::image_fields(row)?;return Ok(json!(if col=="mime"{mime}else{data}));}
+                    if table=="shared_notes" && col!="id" {return crate::sense_notes::backup_field(row,col);}
                     if col == "id" || col.ends_with("_id") {
                         return id(row, col);
                     }
@@ -2061,6 +2093,8 @@ pub fn run(db: &Db, op: &str, p: &V) -> Result<V> {
              ORDER BY g.name,s.meaning,s.id",
             &[id(p,"id")?],
         )?)),
+        "context_gloss" => db.snapshot(||context_gloss_input(db,p)),
+        "context_gloss_save" => db.transaction(||save_context_gloss(db,p)),
         "sense_meaning_update" => db.transaction(||update_sense_meaning(db,p)),
         "gloss_apply" => db.transaction(|| apply_glosses(db, p)),
         "sense_merge" => db.transaction(|| merge_senses(db, p)),
@@ -2071,7 +2105,8 @@ pub fn run(db: &Db, op: &str, p: &V) -> Result<V> {
             let occurrence = db.one("SELECT sense_id FROM occurrences WHERE id=?1 AND document_id=?2", args)?;
             db.write("DELETE FROM occurrences WHERE id=?1 AND document_id=?2", args)?;
             let sense = &occurrence["sense_id"];
-            let last = db.query("SELECT 1 FROM occurrences WHERE sense_id=?1 LIMIT 1", std::slice::from_ref(sense))?.is_empty();
+            let last = db.query("SELECT 1 FROM occurrences WHERE sense_id=?1 LIMIT 1", std::slice::from_ref(sense))?.is_empty()
+                && db.query("SELECT 1 FROM shared_note_members WHERE sense_id=?1 LIMIT 1",std::slice::from_ref(sense))?.is_empty();
             if last {
                 delete_sense(db, sense)?;
             }
@@ -2091,6 +2126,7 @@ pub fn run(db: &Db, op: &str, p: &V) -> Result<V> {
             Ok(V::Null)
         }),
         "backup" => db.transaction(|| backup_data(db)),
+        op if op.starts_with("shared_note") => crate::sense_notes::run(db,op,p),
         op if op.starts_with("review_") => crate::review::run(db,op,p),
         "entry_pos_ai_apply" => crate::pos_repair::ai_apply(db,p),
         "entry_pos_repair_preview" => db.snapshot(||crate::pos_repair::preview(db)),
@@ -2220,6 +2256,37 @@ mod tests {
 
 
     #[test]
+    fn context_gloss_updates_only_one_occurrence_and_rejects_stale_suggestions(){
+        let db=memory();let text="Prices plunged. They plunged.";
+        let doc=import(&db,"Context.txt","txt",text).unwrap();let group=create(&db,"Movement");
+        let mut a=anchor(text,&doc,7);a["context_meaning"]=json!("价格暴跌");a["learning"]=json!({"part_of_speech":"动词（过去式）","entry_part_of_speech":"动词","usage_note":"原笔记","example":"Prices plunged.","related":[]});
+        let first=annotate_at(&db,a,&group,"迅速下降");let second=annotate_at(&db,anchor(text,&doc,21),&group,"迅速下降");
+        let sense=db.one("SELECT * FROM senses",&[]).unwrap();
+        let untouched=db.one("SELECT * FROM occurrences WHERE id=?1",&[second.clone()]).unwrap();
+        let input=context_gloss_input(&db,&json!({"id":first})).unwrap();
+        assert_eq!(input["input"]["selected_text"],"plunged");assert_eq!(input["input"]["context_part_of_speech"],"动词（过去式）");
+        let request=json!({"id":first,"snapshot":input["snapshot"],"meaning":"（价格）急剧下跌"});
+        run(&db,"context_gloss_save",&request).unwrap();
+        assert_eq!(db.one("SELECT context_meaning FROM occurrences WHERE id=?1",&[first.clone()]).unwrap()["context_meaning"],"（价格）急剧下跌");
+        assert_eq!(db.one("SELECT * FROM occurrences WHERE id=?1",&[second.clone()]).unwrap(),untouched);
+        assert_eq!(db.one("SELECT * FROM senses",&[]).unwrap(),sense);
+        assert_eq!(db.one("SELECT learning FROM occurrences WHERE id=?1",&[first.clone()]).unwrap()["learning"],input["snapshot"]["learning"]);
+        assert!(run(&db,"context_gloss_save",&request).is_err());
+        assert!(run(&db,"context_gloss_save",&json!({"id":second,"snapshot":input["snapshot"],"meaning":"不应写入"})).is_err());
+        let fresh=context_gloss_input(&db,&json!({"id":first})).unwrap();
+        assert!(run(&db,"context_gloss_save",&json!({"id":first,"snapshot":fresh["snapshot"],"meaning":"x".repeat(1201)})).is_err());
+        let cleared=run(&db,"context_gloss_save",&json!({"id":first,"snapshot":fresh["snapshot"],"meaning":""})).unwrap();assert!(cleared["context_meaning"].is_null());
+    }
+    #[test]
+    fn unsaved_context_gloss_uses_selected_text_and_its_original_passage(){
+        let db=memory();let text="Prices plunged. They plunged.";
+        let doc=import(&db,"Context.txt","txt",text).unwrap();let mut p=anchor(text,&doc,7);p["lemma"]=json!("plunge");p["meaning"]=json!("迅速下降");
+        let input=context_gloss_input(&db,&p).unwrap();assert!(input["snapshot"].is_null());
+        assert_eq!(input["input"]["selected_text"],"plunged");assert_eq!(input["input"]["entry"],"plunge");assert!(input["input"]["original_context"].as_str().unwrap().contains("⟦plunged⟧"));
+        assert_eq!(db.one("SELECT count(*) AS n FROM occurrences",&[]).unwrap()["n"],0);
+    }
+
+    #[test]
     fn manually_selected_multi_merge_is_atomic_and_keeps_current_entry(){
         let db=memory();let text="Prices plunged. They plunged. More plunged.";
         let doc=import(&db,"Merge.txt","txt",text).unwrap();
@@ -2304,7 +2371,7 @@ mod tests {
         let list=run(&db,"sil_senses",&json!({"code":"unclassified","q":"inspect"})).unwrap();assert_eq!(list[0]["sense_mnemonic"],"共享速记");
         let details=run(&db,"sense_connections",&json!({"id":sense})).unwrap();assert_eq!(details["sense"]["sense_etymology"],"共享词根");
         let choices=candidates(&db,&json!({"document_id":doc,"start":8,"end":17})).unwrap();assert_eq!(choices["notes"][0]["sense_mnemonic"],"共享速记");
-        let backup=backup_data(&db).unwrap();assert_eq!(backup["version"],16);
+        let backup=backup_data(&db).unwrap();assert_eq!(backup["version"],18);
         let restored=memory();run(&restored,"restore",&backup).unwrap();assert_eq!(run(&restored,"sense_origins",&json!({"id":sense})).unwrap(),shared);
         run(&db,"sense_origins_save",&json!({"id":sense,"etymology":"","mnemonic":""})).unwrap();
         let blank=memory();run(&blank,"restore",&backup_data(&db).unwrap()).unwrap();
@@ -2577,7 +2644,7 @@ mod tests {
             assert!(run(&db,"relation_reorder",&json!({"id":a,"kind":kind,"target_ids":[b,b]})).is_err());
             assert!(run(&db,"relation_reorder",&json!({"id":a,"kind":kind,"target_ids":[b]})).is_err());
         }
-        let backup=backup_data(&db).unwrap();assert_eq!(backup["version"],16);
+        let backup=backup_data(&db).unwrap();assert_eq!(backup["version"],18);
         let restored=memory();run(&restored,"restore",&backup).unwrap();
         let restored_order=run(&restored,"sense_connections",&json!({"id":a})).unwrap();
         assert_eq!(restored_order["relations"][0]["target_id"],c);

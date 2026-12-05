@@ -39,3 +39,6 @@ const phonemizer=await readFile('node_modules/@diffusionstudio/piper-wasm/build/
 const {writeFile}=await import('node:fs/promises');
 await writeFile('dist/piper/phonemize.mjs',phonemizer+'\nexport {createPiperPhonemize};\n');
 await cp('vendor/piper','dist/piper/notices',{recursive:true});
+
+await build({entryPoints:['src/note-markdown.ts'],bundle:true,format:'esm',minify:true,outfile:'dist/note-markdown.js'});
+await copyFile('node_modules/marked/LICENSE','dist/marked-LICENSE.md');

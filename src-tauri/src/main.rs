@@ -18,6 +18,7 @@ mod sense_origins;
 mod review;
 mod pos_repair;
 mod sense_pos;
+mod sense_notes;
 mod tags;
 mod updates;
 mod web_import;
@@ -47,6 +48,7 @@ async fn request(state: State<'_, Database>, op: String, payload: Value) -> Resu
         "sil_catalog" => Ok(sil::catalog()),
         "update_info" => Ok(updates::info()),
         "update_check" => updates::check().await,
+        "note_open_link" => crate::sense_notes::open_link(&payload),
         "update_open_link" => updates::open_link(payload["url"].as_str().unwrap_or_default()),
         "piper_status" => Ok(serde_json::json!({"installed":piper::installed(&shared.with_file_name(piper::DIRECTORY)),"size":piper::ASSETS[0].2})),
         "kokoro_status" => {
@@ -222,6 +224,15 @@ async fn request(state: State<'_, Database>, op: String, payload: Value) -> Resu
                 Ok::<_,String>((db.snapshot(||store::selected_merge_input(&db,&params))?,ai::request_key(&shared,&params)?))
             }).await.map_err(|_|"无法读取合并候选")??;
             ai::suggest_sense_merge(&payload,key,input).await
+        }
+        "context_gloss_suggest" => {
+            let params=payload.clone();
+            let (input,key)=tauri::async_runtime::spawn_blocking(move || {
+                let db=Db::open(&path)?;
+                Ok::<_,String>((db.snapshot(||store::context_gloss_input(&db,&params))?,ai::request_key(&shared,&params)?))
+            }).await.map_err(|_|"无法读取原文语境")??;
+            let mut result=ai::suggest_context_gloss(&payload,key,input["input"].clone()).await?;
+            result["snapshot"]=input["snapshot"].clone();Ok(result)
         }
         "sense_gloss_suggest" => {
             let params=payload.clone();
@@ -860,7 +871,7 @@ mod tests {
             use std::io::{Read,Write};
             let base=json!({"lemma":"manger","meaning":"吃东西","context_meaning":"当时正在吃饭","sense_id":null,"semantic_match":true,"group_id":null,"confidence":0.9,
                 "learning":{"part_of_speech":"动词","entry_part_of_speech":"动词","usage_note":"过去时","example":"Ils mangeaient.","related":[]}});
-            for index in 0..11 {
+            for index in 0..12 {
                 let deadline=std::time::Instant::now()+std::time::Duration::from_secs(15);
                 let mut stream=loop {
                     match listener.accept() {Ok((stream,_))=>break stream,Err(error) if error.kind()==std::io::ErrorKind::WouldBlock=>{
@@ -929,6 +940,12 @@ mod tests {
         call("annotate",json!({"language":"en","document_id":candidate_doc,"start":0,"end":10,"lemma":"foreboding","meaning":"令人不安的","ungrouped_capture":true}));
         let cached=call("relation_generate",json!({"language":"en","id":source,"kind":"synonym","endpoint":endpoint,"model":"mock"}));
         assert_eq!(cached["cached"],true);assert!(cached["usage"].is_null());assert_eq!(cached["choices"][0]["lemma"],"foreboding");
+        let mark=call("document",json!({"language":"en","id":adjective_doc}))["marks"][0].clone();
+        let contextual=call("context_gloss_suggest",json!({"language":"en","id":mark["id"],"endpoint":endpoint,"model":"mock"}));
+        assert_eq!(contextual["meaning"],"不祥地");assert_eq!(contextual["snapshot"]["id"],mark["id"]);assert_eq!(contextual["usage"]["total_tokens"],10);
+        call("context_gloss_save",json!({"language":"en","id":mark["id"],"snapshot":contextual["snapshot"],"meaning":"带着不祥意味地"}));
+        let updated=call("document",json!({"language":"en","id":adjective_doc}))["marks"][0].clone();
+        assert_eq!(updated["context_meaning"],"带着不祥意味地");assert_eq!(updated["meaning"],mark["meaning"]);
         server.join().unwrap();
         let _=std::fs::remove_dir_all(path.with_file_name("languages"));
         drop(window);

@@ -693,7 +693,7 @@ mod tests {
         .unwrap();
         run(&db, "review_finish", &json!({"id":q["id"],"rating":3})).unwrap();
         let backup = store::backup_data(&db).unwrap();
-        assert_eq!(backup["version"], 16);
+        assert_eq!(backup["version"], 18);
         let restored = Db::open(std::path::Path::new(":memory:")).unwrap();
         store::init(&restored).unwrap();
         store::run(&restored, "restore", &backup).unwrap();
@@ -1000,7 +1000,7 @@ mod auto_tests {
         )
         .unwrap();
         let data = store::backup_data(&db).unwrap();
-        assert_eq!(data["version"], 16);
+        assert_eq!(data["version"], 18);
         let copy = Db::open(std::path::Path::new(":memory:")).unwrap();
         store::init(&copy).unwrap();
         store::run(&copy, "restore", &data).unwrap();

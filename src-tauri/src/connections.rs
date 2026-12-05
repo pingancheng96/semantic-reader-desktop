@@ -65,6 +65,7 @@ pub fn restore_snapshot(db:&Db,data:&V)->Result<()> {
     Ok(())
 }
 pub fn merge(db:&Db,source:&V,target:&V)->Result<()> {
+    crate::sense_notes::merge(db,source,target)?;
     crate::sense_origins::merge(db,source,target)?;
     crate::sense_pos::merge(db,source,target)?;
     crate::review::merge(db,source,target)?;

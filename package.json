@@ -1,6 +1,6 @@
 {
   "name": "semantic-reader",
-  "version": "0.20.30",
+  "version": "0.20.31",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,6 +11,7 @@
   "dependencies": {
     "@diffusionstudio/piper-wasm": "1.0.0",
     "@tesseract.js-data/eng": "^1.0.0",
+    "marked": "18.4.0",
     "onnxruntime-web": "1.31.1",
     "pdfjs-dist": "^5.7.284",
     "phonemize": "2.0.1",

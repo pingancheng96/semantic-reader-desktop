@@ -1,3 +1,4 @@
+import {ContextGlossEditor} from './context-gloss.js';
 import {SenseMergeButton} from './sense-merge.js';
 import {contextPosLabel} from './context-pos.js';
 import {SensePosEditor,type SensePosFields} from './sense-pos.js';
@@ -409,7 +410,7 @@ function SilSenseList({category,query,library,busy,onCount,openCategory,openDocu
           {row.links?.map(link=><div className="backlink sense-backlink" key={link.id}>
             <button className="quiet" disabled={busy} onClick={()=>openDocument(link.document_id,link.id)}>{link.title} ↗</button>
             <p>{link.context}</p>
-            <p className="backlink-meaning">{link.context_meaning && <>本句释义 · {link.context_meaning}</>}</p>
+            <div className="backlink-meaning"><ContextGlossEditor mark={link} ai={ai} busy={busy} label="本句释义 · "/></div>
           </div>)}
         </details>
       </li>)}</ul>
@@ -1178,11 +1179,10 @@ function App() {
     finally { lock.current = false; setBusy(false); }
   }
   useEffect(()=>{
-    if (mode!=='texts') return;
     let active = true;
     let unlisten: (()=>void)|undefined;
     void listenForFileDrop(paths=>{
-      if (!active || !paths.length) return;
+      if (!active || mode!=='texts' || !paths.length) return;
       if (lock.current) {
         setError('正在处理其他操作，请完成后重新拖入文件。');
         return;
@@ -1201,7 +1201,7 @@ function App() {
   },[mode]);
 
   async function refresh() {
-    setLib(await call<Library>('list'));
+    setLib(await call<Library>('list'));window.dispatchEvent(new Event('shared-notes-updated'));
   }
   useEffect(() => {void task(refresh);}, []);
 
@@ -1257,6 +1257,15 @@ function App() {
     };
     window.addEventListener('sense-merged',merged);return()=>window.removeEventListener('sense-merged',merged);
   },[read?.document.id]);
+  useEffect(()=>{
+    const changed=(event:Event)=>{const value=(event as CustomEvent<{id:string;context_meaning:string|null}>).detail;
+      const patch=(mark:Mark):Mark=>mark.id===value.id?{...mark,context_meaning:value.context_meaning}:mark;
+      setRead(data=>data&&{...data,marks:data.marks.map(patch)});setActiveMark(mark=>mark&&patch(mark));
+      setDetail(data=>data&&{...data,marks:data.marks.map(patch)});setLib(data=>({...data}));setConnectionRevision(v=>v+1);setNotice('本句释义已更新');
+    };
+    window.addEventListener('context-gloss-updated',changed);return()=>window.removeEventListener('context-gloss-updated',changed);
+  },[]);
+  useEffect(()=>{const open=(event:Event)=>setConnectionSense((event as CustomEvent<string>).detail);window.addEventListener('shared-note-open-sense',open);return()=>window.removeEventListener('shared-note-open-sense',open);},[]);
   async function openDoc(id: string, markId = '', allowEditing = false) {
     if(editing&&!allowEditing&&read?.document.id!==id)throw Error('请先保存或取消正文编辑，再切换文章');
     if(read){
@@ -1662,7 +1671,7 @@ function App() {
               pos={activeLearning?.part_of_speech} context={activeMark.context} ai={aiConfigured && autoIpa ? savedAi : undefined}/>
             <section className="word-meaning">
               <h3>本句释义</h3>
-              <p>{activeMark.context_meaning?.trim() || <span className="muted">沿用通用释义</span>}</p>
+              <ContextGlossEditor key={activeMark.id} mark={activeMark} ai={aiConfigured ? savedAi : undefined} busy={busy}/>
             </section>
             <section className="word-meaning">
               <h3>通用释义{activeMark.lemma && activeMark.lemma.trim().toLowerCase()!==activeMark.surface.trim().toLowerCase() &&
@@ -1774,13 +1783,19 @@ function App() {
               await refresh();
               setNotice('标注已保存');
             })}>
-              <fieldset className="annotation-fields" disabled={suggesting}>
+              <fieldset className="annotation-fields" disabled={suggesting||busy}>
               {candidateSenses.length > 0 && <label>相关已有义项（可手动复用）<select value={attachSense} onChange={e=>{setAttachSense(e.target.value);const chosen=candidateSenses.find(sense=>sense.id===e.target.value);if(chosen){setLemma(chosen.lemma);manualLemma.current=null;}}}>
                 <option value="">填写新义项</option>
                 {candidateSenses.map(s=><option key={s.id} value={s.id}>{s.lemma} · {s.meaning}{reusePosLabel(s.id)}</option>)}
               </select></label>}
-              <label>本句释义<textarea value={contextMeaning} maxLength={1200}
+              <label>本句释义<textarea value={contextMeaning} maxLength={1200} disabled={busy||suggesting}
                 placeholder="可留空，沿用通用释义" onChange={e=>setContextMeaning(e.target.value)}/></label>
+              <button type="button" className="quiet sense-gloss-edit" disabled={busy||suggesting||!aiConfigured} onClick={()=>void task(async()=>{
+                const token=selectionRequest.current;
+                const result=await call<{meaning:string;usage?:{total_tokens?:number|null}}>('context_gloss_suggest',{...selection,...savedAi,lemma,meaning:selectedSense?.meaning||meaning});
+                if(selectionRequest.current!==token)return;
+                setContextMeaning(result.meaning);setNotice(`本句释义建议已填入，确认收录后保存${typeof result.usage?.total_tokens==='number'?' · '+result.usage.total_tokens.toLocaleString()+' tokens':''}`);
+              })}>AI 重新生成本句释义</button>
               {selectedSense && <section className="word-meaning">
                 {!visibleCandidateNotes.some(note=>note.id===selectedSense.id) && <SenseOrigins id={selectedSense.id} initial={originsFrom(selectedSense)} ai={aiConfigured ? savedAi : undefined}/>}
                 <h3>通用释义{selectedSense.lemma.trim().toLowerCase()!==selection.surface.trim().toLowerCase() &&
@@ -2008,7 +2023,7 @@ function parseBackupPreview(value:unknown):BackupPreviewData {
     expressions:['id','lemma'],senses:['id','group_id','expression_id','meaning'],
     occurrences:['id','document_id','sense_id','surface','context']
   };
-  if (!data || typeof data.version!=='number' || ![1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16].includes(data.version) ||
+  if (!data || typeof data.version!=='number' || ![1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18].includes(data.version) ||
       !Object.entries(tables).every(([table,columns])=>{
         const rows = data[table];
         return Array.isArray(rows) && rows.every(row=>row && columns.every(key=>typeof row[key]==='string'));
